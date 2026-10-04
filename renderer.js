@@ -1091,7 +1091,7 @@ function filterQueue(query, targetId, isImmersive = false) {
             let encodedSong = encodeURIComponent(JSON.stringify(s));
             html += `
                 <div class="item" data-type="local-search-result" data-song="${encodedSong}" onclick="playNextSearch(${i}, '${targetId}')" style="cursor:pointer;">
-                    <div class="item-left" style="display:flex; align-items:center;"><span class="material-icons-round" style="font-size:16px; margin-right:6px;">${icon}</span> <span style="margin:0; padding:0;">${s.t} - <small>${s.a}</small></span></div>
+                    <div class="item-left" style="display:flex; align-items:center;"><span style="color:var(--dim); margin-right:8px; font-size:0.85rem;">${i + 1}</span><span class="material-icons-round" style="font-size:16px; margin-right:6px;">${icon}</span> <span style="margin:0; padding:0;">${s.t} - <small>${s.a}</small></span></div>
                 </div>`;
         }
     });
