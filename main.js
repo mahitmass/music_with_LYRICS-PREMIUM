@@ -119,6 +119,15 @@ function startYTStreamServer() {
     const CACHE_TTL = 4 * 60 * 60 * 1000; // 4 hours
     let activeYtdlpCalls = 0;
     const MAX_CONCURRENT_YTDLP = 2; // Prevents the death spiral
+    let consecutiveFailures = 0;
+    const FAIL_THRESHOLD = 3; // Flush entire cache after this many consecutive 500s
+
+    // Expose cache flush for IPC
+    global.flushYTCache = () => {
+        urlCache.clear();
+        consecutiveFailures = 0;
+        console.log('[YT Stream] Cache flushed manually via IPC');
+    };
 
     const server = http.createServer(async (req, res) => {
         const ytId = decodeURIComponent(req.url.slice(1));
@@ -153,6 +162,7 @@ function startYTStreamServer() {
                     audioUrl = (rawUrl || '').trim().split('\n')[0];
                     if (audioUrl) {
                         urlCache.set(ytId, { url: audioUrl, expiresAt: Date.now() + CACHE_TTL });
+                        consecutiveFailures = 0; // Reset on success
                         console.log(`[YT Stream OK] ${ytId} — cached for 4hrs`);
                     }
                 } finally {
@@ -204,6 +214,12 @@ function startYTStreamServer() {
 
         } catch (e) {
             console.error('[YT Stream failed]', e.message);
+            consecutiveFailures++;
+            if (consecutiveFailures >= FAIL_THRESHOLD) {
+                console.warn(`[YT Stream] ${consecutiveFailures} consecutive failures — flushing entire URL cache`);
+                urlCache.clear();
+                consecutiveFailures = 0;
+            }
             if (!res.headersSent) res.writeHead(500);
             res.end();
         }
@@ -219,6 +235,7 @@ function startYTStreamServer() {
 startYTStreamServer();
 ipcMain.handle('get-yt-stream-port', () => ytStreamPort);
 ipcMain.handle('yt-stream-ready', () => ytStreamPort > 0);
+ipcMain.handle('flush-yt-cache', () => { if (global.flushYTCache) global.flushYTCache(); return true; });
 
 
 if (!gotTheLock) {
@@ -238,6 +255,17 @@ if (!gotTheLock) {
     if (fs.existsSync(cookiePath)) {
         try { fs.unlinkSync(cookiePath); } catch(e) {}
     }
+
+    // 🔥 AUTO-UPDATE yt-dlp silently on every startup (prevents YouTube breakage)
+    try {
+        const { execFile } = require('child_process');
+        if (ytBinPath && fs.existsSync(ytBinPath)) {
+            execFile(ytBinPath, ['--update-to', 'nightly'], { timeout: 30000 }, (err, stdout) => {
+                if (err) console.warn('[yt-dlp update] Skipped:', err.message);
+                else console.log('[yt-dlp update]', (stdout || '').trim().split('\n').pop());
+            });
+        }
+    } catch(e) { console.warn('[yt-dlp update] Failed:', e.message); }
 
     // 🔥 GLOBALIZE YT MUSIC: Initialize once to prevent rate-limit crashes
     const YTMusic = require('ytmusic-api');

@@ -584,8 +584,10 @@ function play(i) {
 
                     if (failCount > 3) {
                         sessionStorage.setItem('yt_fail_count', '0'); // reset
-                        console.error("Too many consecutive failures, skipping track.");
-                        if (typeof showToast === 'function') showToast("⚠ Stream issues — skipping track.");
+                        console.error("Too many consecutive failures, flushing cache and skipping track.");
+                        // Flush the proxy server's stale URL cache
+                        if (typeof ipcRenderer !== 'undefined') ipcRenderer.invoke('flush-yt-cache').catch(() => {});
+                        if (typeof showToast === 'function') showToast("🔄 Refreshing stream connections...");
                         setTimeout(() => { if (typeof advanceQueueToNext === 'function') advanceQueueToNext(); }, 1500);
                         return;
                     }
