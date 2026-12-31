@@ -178,6 +178,8 @@ body {
 .playlist-section .playlist-links {
     max-height: 0;
     overflow: hidden;
+    padding-right: 6px;
+    margin-right: 4px;
     transition: max-height 0.28s ease;
 }
 
@@ -186,12 +188,57 @@ body {
     overflow: hidden;
 }
 
-.playlist-section:hover {
+.playlist-section:hover,
+.playlist-section.dragging-playlist {
     max-height: 420px;
 }
 
-.playlist-section:hover .playlist-links {
-    max-height: 360px;
+.playlist-section:hover .playlist-links,
+.playlist-section.dragging-playlist .playlist-links {
+    max-height: 296px;
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+.playlist-section .playlist-links.drag-wall-top {
+    box-shadow: inset 0 4px 0 var(--accent);
+}
+
+.playlist-section .playlist-links.drag-wall-bottom {
+    box-shadow: inset 0 -4px 0 var(--accent);
+}
+
+.playlist-section .playlist-links .menu-item {
+    padding: 12px 12px;
+}
+
+.playlist-section .playlist-links .menu-item[draggable="true"] {
+    cursor: pointer;
+}
+
+.playlist-section .playlist-links .menu-item[draggable="true"]:active {
+    cursor: grabbing;
+}
+
+.playlist-section .playlist-links .menu-item:hover {
+    transform: translateX(3px);
+}
+
+.playlist-section .playlist-links::-webkit-scrollbar {
+    width: 5px;
+}
+
+.playlist-section .playlist-links::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.playlist-section .playlist-links::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.2);
+    border-radius: 999px;
+}
+
+.playlist-section .playlist-links::-webkit-scrollbar-thumb:hover {
+    background: var(--accent);
 }
 
 /* LOCAL QUEUE LIST (Inside Sidebar) */
@@ -553,10 +600,16 @@ body {
 
 /* 🔥 THE FIX: Targets the actual buttons (Play, Next/Prev, and AI Tools) */
 .ctrl-icon:active,
-.tool-btn:active,
 .play-btn:active {
     transform: scale(0.75) !important;
     transition: transform 0.05s ease !important;
+}
+
+.tool-btn:active {
+    transform: scale(1.1) !important;
+    background: rgba(255, 255, 255, 0.16);
+    color: var(--accent) !important;
+    transition: background 0.05s ease, color 0.05s ease !important;
 }
 
 .volume-controls {
@@ -587,6 +640,296 @@ input[type=range] {
     background-color: var(--accent);
     color: black;
     font-weight: bold;
+}
+
+/* =========================================
+   SLEEP TIMER SLIDING OPTIONS PANEL
+   ========================================= */
+#track-options-dropdown.options-slider-wrap {
+    position: absolute;
+    bottom: 42px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 196px;
+    z-index: 10020;
+    border: 1px solid #333;
+    border-radius: 10px;
+    background: #1d1d20;
+    overflow: hidden;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.7);
+    transition: width 0.25s cubic-bezier(0.25, 0.8, 0.25, 1);
+}
+
+#track-options-dropdown.options-slider-wrap.sleep-open {
+    width: 248px;
+}
+
+.options-slider-track {
+    display: flex;
+    align-items: flex-end;
+    width: 200%;
+    transition: transform 0.25s cubic-bezier(0.25, 0.8, 0.25, 1);
+}
+
+#track-options-dropdown.sleep-open .options-slider-track {
+    transform: translateX(-50%);
+}
+
+.options-page {
+    width: 50%;
+    flex-shrink: 0;
+    box-sizing: border-box;
+}
+
+/* Collapse inactive page height so there is ZERO empty space at bottom */
+#track-options-dropdown:not(.sleep-open) .options-page-sleep {
+    height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    overflow: hidden;
+}
+
+#track-options-dropdown.sleep-open .options-page-main {
+    height: 0;
+    overflow: hidden;
+}
+
+.options-icon-link {
+    display: flex !important;
+    align-items: center;
+    gap: 8px;
+}
+
+.options-sleep-entry {
+    display: flex !important;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.sleep-badge {
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: #000;
+    background: var(--accent);
+    border-radius: 999px;
+    padding: 1px 7px;
+    line-height: 1.4;
+}
+
+.options-page-sleep {
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.sleep-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.sleep-back-btn {
+    cursor: pointer;
+    font-size: 20px;
+    color: var(--dim);
+    border-radius: 50%;
+    padding: 2px;
+    transition: 0.15s;
+}
+
+.sleep-back-btn:hover {
+    color: white;
+    background: rgba(255, 255, 255, 0.1);
+}
+
+.sleep-title {
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: white;
+    flex: 1;
+}
+
+.sleep-clear-btn {
+    background: rgba(255, 76, 76, 0.18);
+    color: #ff6b6b;
+    border: 1px solid rgba(255, 76, 76, 0.45);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.sleep-clear-btn:hover {
+    background: rgba(255, 76, 76, 0.35);
+    color: white;
+}
+
+.sleep-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.sleep-label {
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: var(--dim);
+    padding-left: 2px;
+}
+
+.sleep-stepper {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 8px;
+    overflow: hidden;
+    transition: border-color 0.15s, background 0.15s;
+}
+
+.sleep-stepper.selected {
+    border-color: var(--accent);
+    background: rgba(76, 194, 255, 0.12);
+}
+
+.sleep-step-btn {
+    width: 40px;
+    height: 36px;
+    border: none;
+    background: rgba(255, 255, 255, 0.06);
+    color: white;
+    font-size: 1.2rem;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: 0.15s;
+}
+
+.sleep-step-btn:hover {
+    background: var(--accent);
+    color: black;
+}
+
+.sleep-step-val {
+    flex: 1;
+    text-align: center;
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: white;
+    user-select: none;
+}
+
+.sleep-end-btn {
+    width: 100%;
+    padding: 9px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.06);
+    color: white;
+    font-size: 0.88rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: 0.15s;
+}
+
+.sleep-end-btn:hover {
+    border-color: var(--accent);
+}
+
+.sleep-end-btn.selected {
+    border-color: var(--accent);
+    background: rgba(76, 194, 255, 0.2);
+    color: var(--accent);
+    font-weight: 700;
+}
+
+.sleep-confirm-btn {
+    width: 100%;
+    padding: 9px 10px;
+    border-radius: 8px;
+    border: none;
+    background: var(--accent);
+    color: black;
+    font-size: 0.9rem;
+    font-weight: 800;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    margin-top: 2px;
+    transition: 0.15s;
+}
+
+.sleep-confirm-btn:hover {
+    filter: brightness(1.1);
+}
+
+/* Compact after-timer action row (slides open ONLY when a timer/end is selected) */
+.sleep-action-wrap {
+    max-height: 0;
+    opacity: 0;
+    overflow: hidden;
+    margin-top: -6px;
+    transition: max-height 0.22s ease, opacity 0.2s ease, margin-top 0.22s ease;
+}
+
+.sleep-action-wrap.visible {
+    max-height: 76px;
+    opacity: 1;
+    margin-top: 0;
+}
+
+.sleep-action-hint {
+    display: none;
+    font-size: 0.68rem;
+    color: var(--accent);
+    background: rgba(76, 194, 255, 0.14);
+    border: 1px solid rgba(76, 194, 255, 0.35);
+    border-radius: 999px;
+    padding: 3px 9px;
+    margin-bottom: 6px;
+    text-align: center;
+}
+
+.sleep-action-hint.show-hint {
+    display: block;
+}
+
+.sleep-action-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 5px;
+}
+
+.sleep-action-chip {
+    padding: 6px 4px;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.05);
+    color: rgba(255, 255, 255, 0.8);
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: 0.15s;
+}
+
+.sleep-action-chip:hover {
+    border-color: var(--accent);
+    color: white;
+}
+
+.sleep-action-chip.selected {
+    background: rgba(76, 194, 255, 0.22);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 700;
 }
 
 
@@ -966,10 +1309,15 @@ input[type=range] {
     flex-direction: column;
     align-items: center;
     overflow-y: auto;
+    scrollbar-width: none;
     scroll-behavior: smooth;
     z-index: 1;
     mask-image: linear-gradient(to bottom, transparent 0%, black 2%, black 85%, transparent 100%);
     -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 2%, black 85%, transparent 100%);
+}
+
+.lyrics-view::-webkit-scrollbar {
+    display: none;
 }
 
 .immersive-search-wrap {
@@ -996,10 +1344,20 @@ input[type=range] {
     margin-top: 8px;
     max-height: 280px;
     overflow-y: auto;
+    scrollbar-width: none;
     border-radius: 10px;
     background: rgba(8, 8, 8, 0.95);
     border: 1px solid rgba(255, 255, 255, 0.08);
     padding: 8px;
+}
+
+#imm-search-results::-webkit-scrollbar,
+#sidebar-search-results::-webkit-scrollbar {
+    display: none;
+}
+
+#sidebar-search-results {
+    scrollbar-width: none;
 }
 
 .lyric-line {
@@ -1030,9 +1388,9 @@ input[type=range] {
     right: 40px;
     display: flex;
     align-items: center;
-    gap: 15px;
+    gap: 2px;
     background: rgba(0, 0, 0, 0.4);
-    padding: 10px 20px;
+    padding: 2px 12px;
     border-radius: 30px;
     backdrop-filter: blur(15px);
     z-index: 10;
@@ -1045,6 +1403,15 @@ input[type=range] {
     color: rgba(255, 255, 255, 0.5);
     transition: 0.2s;
     font-size: 24px;
+    border-radius: 50%;
+}
+
+.lyric-tools > .tool-btn {
+    width: 40px;
+    height: 40px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
 }
 
 .tool-btn:hover,
@@ -1264,7 +1631,7 @@ body.immersive .yt-player-bar {
     padding: 0 8vw;
     pointer-events: none !important;
     opacity: 0;
-    transition: opacity 0.5s ease;
+    transition: opacity 0.5s ease, top 0.55s cubic-bezier(0.22, 1, 0.36, 1), padding 0.55s cubic-bezier(0.22, 1, 0.36, 1);
     z-index: 2;
     /* 🔥 PERFORMANCE FIX: Force display:none so the GPU doesn't process it in the background */
     display: none;
@@ -1293,6 +1660,14 @@ body.immersive .yt-player-bar {
     /* Hardware acceleration hint */
 }
 
+/* Dark colors ONLY: drop overlay + white haze so lifted outline stands out cleanly */
+.cyber-vis-container.dark-vis-fix .cyber-left canvas,
+.cyber-vis-container.dark-vis-fix .cyber-right canvas {
+    mix-blend-mode: normal;
+    opacity: 0.95;
+    filter: none;
+}
+
 /* ==========================================
    DEFAULT MODE (Classic Immersive)
    ========================================== */
@@ -1316,6 +1691,20 @@ body.imm-layout-1 .album-cover {
     border-radius: 50% !important;
     box-shadow: 0 0 80px rgba(0, 255, 200, 0.4) !important;
     animation: spin-cyber 10s linear infinite !important;
+    transition: top 0.55s cubic-bezier(0.22, 1, 0.36, 1), width 0.55s cubic-bezier(0.22, 1, 0.36, 1), height 0.55s cubic-bezier(0.22, 1, 0.36, 1), margin-left 0.55s cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+/* Auto-compact: album art reduces 40%, equalizer moves up modestly & spreads outward to stay clear of lyrics */
+body.immersive.imm-layout-1.cyber-compact .album-cover {
+    top: 42px !important;
+    width: 150px !important;
+    height: 150px !important;
+    margin-left: -75px !important;
+}
+
+body.immersive.imm-layout-1.cyber-compact .cyber-vis-container {
+    top: 82px;
+    padding: 0 3vw;
 }
 
 @keyframes spin-cyber {
@@ -1333,6 +1722,11 @@ body.imm-layout-1 .lyrics-view {
     user-select: none;
     mask-image: linear-gradient(to bottom, transparent 0%, black 15%, black 85%, transparent 100%);
     -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 15%, black 85%, transparent 100%);
+    transition: margin-top 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+body.immersive.imm-layout-1.cyber-compact .lyrics-view {
+    margin-top: 132px !important;
 }
 
 body.immersive.imm-layout-1 .cyber-vis-container {
@@ -1511,6 +1905,117 @@ body.immersive:has(.lyric-tools:hover) .yt-player-bar {
     }
 }
 
+/* Split Download Complete Toast + Top-Right Particle Disintegration */
+.dl-split-overlay {
+    position: fixed;
+    left: 50%;
+    bottom: 95px;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: stretch;
+    z-index: 10050;
+    font-size: 0.9rem;
+    max-width: min(82vw, 560px);
+    animation: toast-bounce 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
+    pointer-events: auto;
+}
+
+.dl-split-left {
+    background: rgba(0, 0, 0, 0.82);
+    color: white;
+    padding: 12px 18px 12px 24px;
+    border: 1px solid var(--accent);
+    border-right: none;
+    border-radius: 30px 0 0 30px;
+    backdrop-filter: blur(10px);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.dl-split-right,
+.dl-view-ghost {
+    background: rgba(0, 0, 0, 0.82);
+    color: var(--accent);
+    padding: 12px 22px 12px 16px;
+    border: 1px solid var(--accent);
+    border-left: 1px solid rgba(76, 194, 255, 0.35);
+    border-radius: 0 30px 30px 0;
+    backdrop-filter: blur(10px);
+    font-family: inherit;
+    font-size: 0.9rem;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    box-sizing: border-box;
+}
+
+.dl-split-right:hover .dl-view-text,
+.dl-view-ghost:hover .dl-view-text {
+    text-decoration: underline;
+}
+
+.dl-view-ghost {
+    position: fixed;
+    z-index: 10050;
+    pointer-events: auto;
+    margin: 0;
+    transition: border-radius 0.24s ease, padding 0.24s ease, background-color 0.55s ease, border-color 0.55s ease, backdrop-filter 0.55s ease;
+}
+
+.dl-view-ghost.pill-round {
+    border-radius: 30px;
+    border-left-color: var(--accent);
+    padding-left: 20px;
+    padding-right: 20px;
+}
+
+.dl-view-ghost.bg-dissolve {
+    background: rgba(0, 0, 0, 0) !important;
+    border-color: rgba(76, 194, 255, 0) !important;
+    backdrop-filter: blur(0px) !important;
+}
+
+.dl-view-text {
+    display: inline-block;
+    transition: opacity 0.42s ease, transform 0.42s ease;
+}
+
+.dl-view-text.text-dissolve {
+    opacity: 0;
+    transform: translate(10px, -8px) scale(0.95);
+}
+
+.dl-particle-layer {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 10060;
+    overflow: hidden;
+}
+
+.dl-particle {
+    position: fixed;
+    border-radius: 2px;
+    opacity: 1;
+    pointer-events: none;
+    animation: dl-drift-topright ease-out forwards;
+}
+
+@keyframes dl-drift-topright {
+    0% {
+        opacity: 0.95;
+        transform: translate(0, 0) rotate(0deg) scale(1);
+    }
+    100% {
+        opacity: 0;
+        transform: translate(var(--dx), var(--dy)) rotate(var(--rot)) scale(0.25);
+    }
+}
+
 /* RETRY OVERLAY */
 #retry-overlay {
     display: none;
@@ -1521,8 +2026,8 @@ body.immersive:has(.lyric-tools:hover) .yt-player-bar {
     height: 100vh;
     background: rgba(0, 0, 0, 0.9);
     backdrop-filter: blur(25px);
-    z-index: 100;
-    padding: 40px 100px;
+    z-index: 9998;
+    padding: 40px 100px 120px 100px;
     opacity: 0;
     transform: translateY(30px);
     transition: 0.4s ease;
@@ -1534,6 +2039,19 @@ body.retry-mode #retry-overlay {
     display: flex;
     opacity: 1;
     transform: translateY(0);
+}
+
+body.retry-mode .lyric-tools,
+body.retry-mode .nav-back-btn {
+    display: none !important;
+}
+
+body.retry-mode .yt-player-bar {
+    position: fixed !important;
+    bottom: 0;
+    left: 0;
+    width: 100vw;
+    z-index: 10000 !important;
 }
 
 .retry-item {
@@ -1566,7 +2084,7 @@ body.retry-mode #retry-overlay {
     background: #111;
     border: 1px solid #333;
     border-radius: 12px;
-    z-index: 110;
+    z-index: 10010;
     padding: 30px;
     flex-direction: column;
     box-shadow: 0 20px 50px rgba(0, 0, 0, 0.8);
@@ -1642,54 +2160,6 @@ body.retry-mode #retry-overlay {
         opacity: 1;
         transform: scale(1);
     }
-}
-
-
-/* =========================================
-   AI BACKGROUND TASK SPINNER
-   ========================================= */
-@keyframes simple-spin {
-    from {
-        transform: rotate(0deg);
-    }
-
-    to {
-        transform: rotate(360deg);
-    }
-}
-
-#ai-task-indicator {
-    position: fixed;
-    bottom: 120px;
-    left: 30px;
-    background: rgba(0, 0, 0, 0.85);
-    backdrop-filter: blur(15px);
-    border: 1px solid var(--accent);
-    padding: 12px 20px;
-    border-radius: 30px;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    color: white;
-    font-size: 0.9rem;
-    font-weight: bold;
-    z-index: 10000;
-    opacity: 0;
-    transform: translateY(20px);
-    pointer-events: none;
-    transition: all 0.3s ease;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
-}
-
-#ai-task-indicator.show {
-    opacity: 1;
-    transform: translateY(0);
-}
-
-.ai-spinner {
-    animation: simple-spin 1.5s linear infinite;
-    color: var(--accent);
-    font-size: 22px !important;
 }
 
 

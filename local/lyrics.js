@@ -1,7 +1,6 @@
 // ==========================================
 // --- LYRICS.JS ---
-// Handles: Lyrics fetching, display, editing, syncing,
-//          AI generation, retry UI, plain text sync
+// Handles: Lyrics fetching, display, editing, syncing, retry UI
 // Loaded BEFORE renderer.js in index.html
 // ==========================================
 // ==========================================
@@ -11,56 +10,15 @@
 //       lyricScrollTimeout, songSyncOffset are declared in renderer.js
 //       as shared globals. This file only USES them.
 
-// AI Task state (shared with renderer via window scope)
 // 🔥 NEW: Flawless Unique ID generator for lyrics sync & saving
 function getLyricTrackId(s) {
     if (!s) return 'unknown';
     return s.isOnline ? s.t + '::' + s.a : s.p;
 }
-let aiWorker = null;
-let aiTaskQueue = [];
-let isAIBusy = false;
-let currentAITask = null;
 
 // Retry UI state
 let currentRetryData = [];
 let selectedRetryIndex = null;
-
-// ==========================================
-// --- AI BUTTON HELPER ---
-// ==========================================
-function updateAIButtons(display, title, isSpinning = false) {
-    const btn1 = document.getElementById('btn-ai-sync');
-    const btn2 = document.getElementById('main-ai-btn');
-
-    if (btn1) {
-        btn1.style.display = display;
-        btn1.title = title;
-        btn1.innerText = isSpinning ? 'sync' : 'auto_awesome';
-        btn1.style.animation = isSpinning ? 'simple-spin 1.5s linear infinite' : 'none';
-    }
-    if (btn2) {
-        btn2.style.display = display;
-        btn2.title = title;
-        btn2.innerText = isSpinning ? 'sync' : 'auto_awesome';
-        btn2.style.animation = isSpinning ? 'simple-spin 1.5s linear infinite' : 'none';
-    }
-
-    let indicator = document.getElementById('ai-task-indicator');
-    if (!indicator) {
-        indicator = document.createElement('div');
-        indicator.id = 'ai-task-indicator';
-        indicator.innerHTML = `<span class="material-icons-round ai-spinner">sync</span> <span id="ai-task-text">AI Generating...</span>`;
-        document.body.appendChild(indicator);
-    }
-
-    if (isSpinning) {
-        indicator.classList.add('show');
-        document.getElementById('ai-task-text').innerText = title || "AI is working in background...";
-    } else {
-        indicator.classList.remove('show');
-    }
-}
 
 // ==========================================
 // --- TOGGLE LYRICS ON/OFF ---
@@ -84,6 +42,7 @@ function toggleLyrics() {
         }
     } else {
         lyrics = [];
+        if (typeof resetCyberCompactState === 'function') resetCyberCompactState();
         lContent.innerHTML = `<div style="padding: 20px; color: var(--dim); text-align: center; margin-top: 50%; transform: translateY(-50%); font-size: 0.95rem;">Lyrics are disabled to save power.<br><span style="font-size: 0.8rem; opacity: 0.7;">Click the <span class="material-icons-round" style="font-size: 16px; vertical-align: middle;">subtitles_off</span> button to enable.</span></div>`;
     }
 }
@@ -103,6 +62,7 @@ function toggleNoLyrics() {
         localStorage.setItem('noLyr_' + uid, "true");
 // ...
         lyrics = [];
+        if (typeof resetCyberCompactState === 'function') resetCyberCompactState();
         lContent.innerHTML = '<p class="lyric-line" style="opacity: 1; filter:blur(0)">Lyrics permanently disabled for this track.</p>';
     }
     updateToolIcons();
@@ -168,11 +128,32 @@ function getCleanTitle(s) {
 }
 
 // ==========================================
+// --- AUTO-RETRY HELPER FOR TRANSIENT 5XX ---
+// ==========================================
+async function fetchLrcWithRetry(url, options, retries = 2, delayMs = 800) {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+            const res = await fetch(url, options);
+            if (![500, 502, 503, 504].includes(res.status) || attempt === retries) {
+                return res;
+            }
+        } catch (err) {
+            lastErr = err;
+            if (attempt === retries) throw err;
+        }
+        await new Promise(r => setTimeout(r, delayMs * (attempt + 1)));
+    }
+    throw lastErr || new Error('Request failed');
+}
+
+// ==========================================
 // --- FETCH LYRICS FROM LRCLIB ---
 // ==========================================
 async function getLyrics(s) {
     if (!lyricsEnabled) {
         lyrics = [];
+        if (typeof resetCyberCompactState === 'function') resetCyberCompactState();
         lContent.innerHTML = `<div style="padding: 20px; color: var(--dim); text-align: center; margin-top: 50%; transform: translateY(-50%); font-size: 0.95rem;">Lyrics are disabled to save power.</div>`;
         return;
     }
@@ -184,6 +165,7 @@ async function getLyrics(s) {
         lyrIdx = -1;
 
         if (localStorage.getItem('noLyr_' + cSongId)) {
+            if (typeof resetCyberCompactState === 'function') resetCyberCompactState();
             lContent.innerHTML = '<p class="lyric-line" style="opacity: 1; filter:blur(0)">Lyrics disabled for this track.</p>';
             return;
         }
@@ -213,8 +195,10 @@ async function getLyrics(s) {
 
         const headers = { 'User-Agent': 'ProMediaPlayer/1.0.0 (https://github.com/mahitmass/music_with_LYRICS)' };
 
+        const cleanArtist = typeof cleanTopicText === 'function' ? cleanTopicText(s.a || '') : (s.a || '');
         const durationParam = audio.duration > 0 ? `&duration=${Math.round(audio.duration)}` : '';
-        let res = await fetch(`https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(s.a || '')}${durationParam}`, { headers });
+        let res = await fetchLrcWithRetry(`https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(cleanArtist)}${durationParam}`, { headers });
+        if (!queue[curIdx] || getLyricTrackId(queue[curIdx]) !== cSongId) return;
 
         if (res.status === 429 || res.status === 403) {
             lContent.innerHTML = '<p class="lyric-line" style="opacity:1; color:#ff4c4c;">API Cooldown. Waiting...</p>';
@@ -225,7 +209,8 @@ async function getLyrics(s) {
 
         let data = await res.json();
         if (!data || (!data[0]?.syncedLyrics && !data[0]?.plainLyrics)) {
-            res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent((s.a || '') + ' ' + cleanTitle)}${durationParam}`, { headers });
+            res = await fetchLrcWithRetry(`https://lrclib.net/api/search?q=${encodeURIComponent(cleanArtist + ' ' + cleanTitle)}${durationParam}`, { headers });
+            if (!queue[curIdx] || getLyricTrackId(queue[curIdx]) !== cSongId) return;
             if (res.ok) data = await res.json();
         }
 
@@ -267,20 +252,14 @@ async function getLyrics(s) {
             }
             show(finalLyrics);
         } else {
-            const isSongInAIQueue = currentAITask?.p === s.p || aiTaskQueue.some(t => t.song.p === s.p);
-            if (isSongInAIQueue) {
-                lContent.innerHTML = '<p class="lyric-line" style="opacity: 1; filter: blur(0px);">AI is generating lyrics in background...</p>';
-                updateAIButtons('block', 'AI is working...', true);
-            } else {
-                lContent.innerHTML = `<p class="lyric-line" style="opacity: 1; filter: blur(0px);">No lyrics found in database.</p>`;
-                showToast("No lyrics found. Click ✨ to Generate with AI.");
-                updateAIButtons('block', 'Generate Lyrics with AI', false);
-                if (s.isOnline) localStorage.setItem('apiEmpty_' + cSongId, "true");
-            }
+            if (typeof resetCyberCompactState === 'function') resetCyberCompactState();
+            lContent.innerHTML = `<p class="lyric-line" style="opacity: 1; filter: blur(0px);">No lyrics found in database.</p>`;
+            if (s.isOnline) localStorage.setItem('apiEmpty_' + cSongId, "true");
         }
 
     } catch (e) {
         console.error("Lyric Fetch Error:", e);
+        if (typeof resetCyberCompactState === 'function') resetCyberCompactState();
         lContent.innerHTML = `<p class="lyric-line" style="opacity: 1; filter:blur(0); color:#ff4c4c;">App Error: ${e.message}</p>`;
     }
 }
@@ -295,17 +274,6 @@ function show(lrc) {
 
     const reg = /\[(\d{2}):(\d{2}\.\d+)\]/;
     const isSynced = reg.test(lrc);
-
-    const isSongInAIQueue = currentAITask?.p === queue[curIdx]?.p || aiTaskQueue.some(t => t.song.p === queue[curIdx]?.p);
-
-    if (isSongInAIQueue) {
-        updateAIButtons('block', 'AI is working...', true);
-    } else if (!isSynced && queue[curIdx]) {
-        showToast("Only plain text found. Click ✨ to Auto-Sync.");
-        updateAIButtons('block', 'AI Auto-Sync Plain Text', false);
-    } else {
-        updateAIButtons('none', '', false);
-    }
 
     lrc.split('\n').forEach(line => {
         if (isSynced) {
@@ -338,6 +306,8 @@ function show(lrc) {
             }
         }
     });
+
+    if (typeof syncCyberCompactForLyrics === 'function') syncCyberCompactForLyrics(7000);
 }
 
 // ==========================================
@@ -450,17 +420,8 @@ function getDurationScore(targetDuration, resultDuration) {
 
 // --- Render retry results into container ---
 function renderRetryResults(results, container) {
-    const aiRetryButtonHTML = `
-        <div class="retry-item" onclick="exitRetryUI(); triggerManualAIGeneration();" style="text-align:center; border: 1px dashed rgba(76,194,255,0.4); background: rgba(76,194,255,0.05); margin-top: 10px;">
-            <div style="color:var(--accent); font-size:1.1rem; font-weight:700; display:flex; align-items:center; justify-content:center; gap:10px;">
-                <span class="material-icons-round">auto_awesome</span> Force AI Re-Generation
-            </div>
-            <div style="color:rgba(255,255,255,0.5); font-size:0.85rem; margin-top:5px">Ignore database and use local AI transcription</div>
-        </div>
-    `;
-
     if (results.length === 0) {
-        container.innerHTML = `<p style="padding:30px; color:var(--dim); text-align:center">No alternative lyrics found in database.</p>${aiRetryButtonHTML}`;
+        container.innerHTML = `<p style="padding:30px; color:var(--dim); text-align:center">No alternative lyrics found in database.</p>`;
         return;
     }
 
@@ -500,7 +461,7 @@ function renderRetryResults(results, container) {
         </div>`;
     });
 
-    container.innerHTML = html + aiRetryButtonHTML;
+    container.innerHTML = html;
 }
 
 // --- Score and sort results ---
@@ -525,7 +486,7 @@ async function triggerRetryUI() {
 
     const s = queue[curIdx];
     const cleanTitle = getCleanTitle(s);
-    const artistName = s.a || '';
+    const artistName = typeof cleanTopicText === 'function' ? cleanTopicText(s.a || '') : (s.a || '');
     const headers = { 'User-Agent': 'music-player-mass/1.0.0 (https://github.com/mahitmass/music_with_LYRICS)' };
     const targetDur = audio.duration > 0 ? audio.duration : 0;
 
@@ -536,7 +497,7 @@ async function triggerRetryUI() {
     try {
         // Strategy 1: Exact match with track_name + artist_name (strict)
         let allResults = [];
-        const exactRes = await fetch(`https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(artistName)}`, { headers });
+        const exactRes = await fetchLrcWithRetry(`https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(artistName)}`, { headers });
         if (exactRes.ok) {
             const exactData = await exactRes.json();
             if (exactData && Array.isArray(exactData)) allResults.push(...exactData);
@@ -544,7 +505,7 @@ async function triggerRetryUI() {
 
         // Strategy 2: Broad q= search for additional results
         const broadQ = encodeURIComponent(`${artistName} ${cleanTitle}`);
-        const broadRes = await fetch(`https://lrclib.net/api/search?q=${broadQ}`, { headers });
+        const broadRes = await fetchLrcWithRetry(`https://lrclib.net/api/search?q=${broadQ}`, { headers });
         if (broadRes.ok) {
             const broadData = await broadRes.json();
             if (broadData && Array.isArray(broadData)) {
@@ -582,7 +543,7 @@ async function retryCustomSearch() {
     const targetDur = audio.duration > 0 ? audio.duration : 0;
 
     try {
-        const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(customQuery)}`, { headers });
+        const res = await fetchLrcWithRetry(`https://lrclib.net/api/search?q=${encodeURIComponent(customQuery)}`, { headers });
         if (!res.ok) throw new Error("Database offline");
 
         let data = await res.json();
@@ -641,195 +602,6 @@ function openRetryPreview(index) {
 
 function closeRetryPreview() {
     document.getElementById('retry-preview-modal').classList.remove('active');
-}
-
-// ==========================================
-// --- AI LYRICS GENERATION PIPELINE ---
-// ==========================================
-function triggerManualAIGeneration() {
-    const song = queue[curIdx];
-    if (!song) return;
-
-    if (currentAITask?.p === song.p || aiTaskQueue.some(t => t.song.p === song.p)) {
-        showToast("Already in AI queue!");
-        return;
-    }
-
-    const plainTextElements = document.querySelectorAll('#l-content .lyric-line');
-    const originalPlainText = Array.from(plainTextElements).map(p => p.innerText).join('\n');
-
-    aiTaskQueue.push({ song: song, plainText: originalPlainText, duration: audio.duration });
-    updateAIButtons('block', 'AI is queued...', true);
-
-    if (!isAIBusy) {
-        showToast("✨ AI started! You can safely switch songs.");
-        processNextAITask();
-    } else {
-        showToast(`Added to AI Queue (Position: ${aiTaskQueue.length})`);
-    }
-}
-
-function processNextAITask() {
-    if (aiTaskQueue.length === 0) {
-        isAIBusy = false;
-        currentAITask = null;
-        return;
-    }
-
-    isAIBusy = true;
-    const task = aiTaskQueue.shift();
-    currentAITask = task.song;
-
-    generateAILyrics(task.song).then((result) => {
-        const s = result.song;
-        let lrcText = result.lrc;
-
-        if (task.plainText && task.plainText.length > 20) {
-            lrcText = smartSyncPlainLyrics(lrcText, task.plainText, task.duration);
-        }
-
-        const lDir = path.join(path.dirname(s.p), 'Lyrics');
-        const lPath = path.join(lDir, s.a + ' - ' + getCleanTitle(s) + '.lrc');
-        if (!fs.existsSync(lDir)) fs.mkdirSync(lDir);
-        fs.writeFileSync(lPath, lrcText);
-        localStorage.removeItem('apiEmpty_' + (s.id || s.p));
-
-        if (queue[curIdx] && queue[curIdx].p === s.p) {
-            show(lrcText);
-            updateAIButtons('none', '', false);
-        } else {
-            showToast(`Lyrics for "${s.t}" finished generating!`);
-        }
-        processNextAITask();
-    }).catch(e => {
-        showToast(`AI Failed for "${task.song.t}": ` + e.message);
-        if (queue[curIdx] && queue[curIdx].p === task.song.p) {
-            updateAIButtons('block', 'Retry AI Generation', false);
-        }
-        processNextAITask();
-    });
-}
-
-async function generateAILyrics(song) {
-    try {
-        updateAIButtons('block', 'AI Engine is running...', true);
-        
-        // 🔥 THE FIX: Ask for the ipcRenderer directly inline here so it doesn't cause global conflicts!
-        const result = await require('electron').ipcRenderer.invoke('transcribe-audio', song.p);
-        
-        if (result.status === 'success') {
-            return { lrc: result.lrc, song: song };
-        } else {
-            throw new Error(result.message || result.details || "Transcription failed");
-        }
-    } catch (error) {
-        console.error("Renderer AI Error:", error);
-        throw error;
-    }
-}
-
-// IPC status updates from main process
-// 🔥 THE FIX: Call require('electron') directly inline for the listener too!
-require('electron').ipcRenderer.on('ai-transcription-status', (event, { status, message, songPath }) => {
-    if (typeof queue !== 'undefined' && queue[curIdx] && (queue[curIdx].p === songPath || queue[curIdx].id === songPath || queue[curIdx].ytId === songPath)) {
-        if (status === 'loading' || status === 'transcribing') {
-            updateAIButtons('block', message, true);
-            const lContent = document.getElementById('l-content');
-            if (lContent) lContent.innerHTML = `<p class="lyric-line" style="opacity: 1; filter: blur(0px);">${message}</p>`;
-        } else if (status === 'error') {
-            if (typeof showToast === 'function') showToast(`AI Error for "${currentAITask?.t || 'song'}": ${message}`);
-            updateAIButtons('block', 'Retry AI Generation', false);
-            const lContent = document.getElementById('l-content');
-            if (lContent) lContent.innerHTML = `<p class="lyric-line" style="opacity: 1; filter:blur(0); color:#ff4c4c;">AI Error: ${message}</p>`;
-        }
-    }
-});
-
-// ==========================================
-// --- SMART PLAIN TEXT SYNC (TIMESTAMP HIJACKER) ---
-// ==========================================
-function smartSyncPlainLyrics(aiLrc, plainText, audioDuration) {
-    if (!plainText || plainText.trim().length === 0) return aiLrc;
-
-    const timeRegex = /\[(\d{2}:\d{2}\.\d{2,3})\](.*)/;
-    let aiLines = aiLrc.split('\n').map(l => {
-        let m = l.match(timeRegex);
-        if (!m) return null;
-        let timeSec = parseInt(m[1].split(':')[0]) * 60 + parseFloat(m[1].split(':')[1]);
-        return { timeStr: m[1], timeSec: timeSec, clean: m[2].toLowerCase().replace(/[^\w\s]/g, ' ') };
-    }).filter(Boolean);
-
-    if (aiLines.length === 0) return aiLrc;
-
-    let plainLines = plainText.split('\n').map(l => l.trim()).filter(l => l &&
-        !l.includes("Waking up") && !l.includes("Searching") &&
-        !l.includes("Only plain text") && !l.includes("No lyrics found") &&
-        !l.includes("AI is generating"));
-    if (plainLines.length === 0) return aiLrc;
-
-    let mapped = [];
-    let aiIndex = 0;
-    let lastTimeSec = -1;
-    const stopWords = ['a', 'the', 'and', 'but', 'or', 'for', 'in', 'is', 'it', 'you', 'i', 'my', 'me', 'yeah', 'oh', 'ooh', 'ah', 'to', 'of', 'on'];
-
-    // PASS 1: Anchor obvious matches
-    for (let i = 0; i < plainLines.length; i++) {
-        let pLine = plainLines[i];
-        let pClean = pLine.toLowerCase().replace(/[^\w\s]/g, ' ').trim();
-        if (!pClean) { mapped.push({ text: pLine, timeSec: null }); continue; }
-
-        let bestMatchIdx = -1;
-        let bestScore = 0;
-        let pWords = pClean.split(/\s+/).filter(w => w.length > 1 && !stopWords.includes(w));
-        if (pWords.length === 0) pWords = pClean.split(/\s+/).filter(w => w.length > 0);
-
-        for (let j = aiIndex; j < Math.min(aiIndex + 6, aiLines.length); j++) {
-            let aClean = aiLines[j].clean;
-            let matchCount = pWords.reduce((acc, w) => aClean.includes(w) ? acc + 1 : acc, 0);
-            let score = matchCount / pWords.length;
-            let timeDiff = aiLines[j].timeSec - lastTimeSec;
-            if (score > bestScore && timeDiff >= 0.5 && timeDiff < 20) {
-                bestScore = score;
-                bestMatchIdx = j;
-            }
-        }
-
-        if (bestMatchIdx !== -1 && bestScore >= 0.3) {
-            lastTimeSec = aiLines[bestMatchIdx].timeSec;
-            mapped.push({ text: pLine, timeSec: lastTimeSec });
-            aiIndex = bestMatchIdx + 1;
-        } else {
-            mapped.push({ text: pLine, timeSec: null });
-        }
-    }
-
-    // PASS 2: Rubber band interpolation for gaps
-    let result = [];
-    let finalAudioDur = audioDuration || (aiLines[aiLines.length - 1].timeSec + 10);
-
-    for (let i = 0; i < mapped.length; i++) {
-        if (mapped[i].timeSec === null) {
-            let prevTime = 0;
-            for (let j = i - 1; j >= 0; j--) {
-                if (mapped[j].timeSec !== null) { prevTime = mapped[j].timeSec; break; }
-            }
-            let nextTime = finalAudioDur;
-            let nextIdx = mapped.length;
-            for (let j = i + 1; j < mapped.length; j++) {
-                if (mapped[j].timeSec !== null) { nextTime = mapped[j].timeSec; nextIdx = j; break; }
-            }
-            let gapCount = (nextIdx - i) + 1;
-            let timeGap = (nextTime - prevTime) / gapCount;
-            if (timeGap > 4) timeGap = 2.5;
-            mapped[i].timeSec = prevTime + timeGap;
-        }
-        let t = mapped[i].timeSec;
-        let m = Math.floor(t / 60).toString().padStart(2, '0');
-        let s = (t % 60).toFixed(2).padStart(5, '0');
-        result.push(`[${m}:${s}] ${mapped[i].text}`);
-    }
-
-    return result.join('\n');
 }
 
 // ==========================================

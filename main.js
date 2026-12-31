@@ -95,24 +95,64 @@ function fastDownload(urlStr, destPath, isAudio, event) {
     });
 }
 
-function downloadAudioToTemp(audioPath) {
-  return new Promise((resolve, reject) => {
-    const tempFilePath = path.join(app.getPath('temp'), 'lyrics-generation-target.mp4');
-
-    try {
-      if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath);
-    } catch (e) {}
-
-    fastDownload(audioPath, tempFilePath, false, null)
-      .then(() => resolve(tempFilePath))
-      .catch(reject);
-  });
-}
-
 // ==========================================
 // --- YT-DLP CACHED STREAM SERVER (CORS SAFE) --
 // ==========================================
 let ytStreamPort = 0;
+const SLEEP_CACHE_DIR = path.join(app.getPath('temp'), 'mpm-sleep-cache');
+const sleepDiskCache = new Map(); // ytId/key -> local .m4a filePath
+let sleepPrecacheToken = 0;
+
+function clearSleepCacheDir() {
+    sleepPrecacheToken++;
+    sleepDiskCache.clear();
+    try {
+        if (fs.existsSync(SLEEP_CACHE_DIR)) {
+            fs.rmSync(SLEEP_CACHE_DIR, { recursive: true, force: true });
+        }
+    } catch (e) {}
+}
+
+function serveLocalCachedAudio(filePath, req, res) {
+    try {
+        const stat = fs.statSync(filePath);
+        const total = stat.size;
+        const baseHeaders = {
+            'Content-Type': 'audio/mp4',
+            'Access-Control-Allow-Origin': '*',
+            'Accept-Ranges': 'bytes'
+        };
+        const range = req.headers['range'];
+        if (range) {
+            const match = range.match(/bytes=(\d+)-(\d*)/);
+            if (match) {
+                const start = parseInt(match[1], 10);
+                const end = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+                if (start >= total) {
+                    res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+                    res.end();
+                    return;
+                }
+                res.writeHead(206, {
+                    ...baseHeaders,
+                    'Content-Range': `bytes ${start}-${end}/${total}`,
+                    'Content-Length': (end - start) + 1
+                });
+                const stream = fs.createReadStream(filePath, { start, end });
+                stream.pipe(res);
+                req.on('close', () => stream.destroy());
+                return;
+            }
+        }
+        res.writeHead(200, { ...baseHeaders, 'Content-Length': total });
+        const stream = fs.createReadStream(filePath);
+        stream.pipe(res);
+        req.on('close', () => stream.destroy());
+    } catch (e) {
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+    }
+}
 
 function startYTStreamServer() {
     const urlCache = new Map(); // ytId → { url, expiresAt }
@@ -121,11 +161,13 @@ function startYTStreamServer() {
     const MAX_CONCURRENT_YTDLP = 2; // Prevents the death spiral
     let consecutiveFailures = 0;
     const FAIL_THRESHOLD = 3; // Flush entire cache after this many consecutive 500s
+    let ytBotCooldownUntil = 0;
 
     // Expose cache flush for IPC
     global.flushYTCache = () => {
         urlCache.clear();
         consecutiveFailures = 0;
+        ytBotCooldownUntil = 0;
         console.log('[YT Stream] Cache flushed manually via IPC');
     };
 
@@ -134,6 +176,13 @@ function startYTStreamServer() {
         if (!ytId) { res.writeHead(400); res.end(); return; }
 
         try {
+            // ── 0. SLEEP TIMER OFFLINE DISK CACHE (works even with Wi-Fi 100% OFF!) ──
+            const offlineFile = sleepDiskCache.get(ytId);
+            if (offlineFile && fs.existsSync(offlineFile)) {
+                console.log(`[YT Stream Offline Cache] Serving ${ytId} from disk`);
+                return serveLocalCachedAudio(offlineFile, req, res);
+            }
+
             let audioUrl = null;
             const cached = urlCache.get(ytId);
 
@@ -141,6 +190,14 @@ function startYTStreamServer() {
             if (cached && cached.expiresAt > Date.now()) {
                 audioUrl = cached.url;
             } else {
+                // ── 1b. BOT-CHECK COOLDOWN GUARD (stop hammering YouTube while cooling down!) ──
+                if (Date.now() < ytBotCooldownUntil) {
+                    console.warn(`[YT Stream] Cooling down after YouTube bot-check — skipping ${ytId}`);
+                    if (!res.headersSent) res.writeHead(429);
+                    res.end();
+                    return;
+                }
+
                 // ── 2. CONCURRENCY GUARD ──
                 if (activeYtdlpCalls >= MAX_CONCURRENT_YTDLP) {
                     console.warn(`[YT Stream] Too busy, rejecting ${ytId}`);
@@ -157,12 +214,12 @@ function startYTStreamServer() {
                         noWarnings: true,
                         noCheckCertificates: true,
                         impersonate: 'chrome',
-                        rmCacheDir: true,
                     });
                     audioUrl = (rawUrl || '').trim().split('\n')[0];
                     if (audioUrl) {
                         urlCache.set(ytId, { url: audioUrl, expiresAt: Date.now() + CACHE_TTL });
                         consecutiveFailures = 0; // Reset on success
+                        ytBotCooldownUntil = 0;
                         console.log(`[YT Stream OK] ${ytId} — cached for 4hrs`);
                     }
                 } finally {
@@ -213,7 +270,19 @@ function startYTStreamServer() {
             });
 
         } catch (e) {
-            console.error('[YT Stream failed]', e.message);
+            const msg = e && e.message ? e.message : String(e);
+            console.error('[YT Stream failed]', msg);
+            if (/sign in to confirm|not a bot|too many requests|\b429\b/i.test(msg)) {
+                ytBotCooldownUntil = Date.now() + 20000;
+                consecutiveFailures = 0;
+                console.warn('[YT Bot Check] Pausing yt-dlp calls for 20s to avoid extending YouTube cooldown');
+                if (win && !win.isDestroyed()) {
+                    win.webContents.send('yt-bot-cooldown');
+                }
+                if (!res.headersSent) res.writeHead(429);
+                res.end();
+                return;
+            }
             consecutiveFailures++;
             if (consecutiveFailures >= FAIL_THRESHOLD) {
                 console.warn(`[YT Stream] ${consecutiveFailures} consecutive failures — flushing entire URL cache`);
@@ -237,6 +306,65 @@ ipcMain.handle('get-yt-stream-port', () => ytStreamPort);
 ipcMain.handle('yt-stream-ready', () => ytStreamPort > 0);
 ipcMain.handle('flush-yt-cache', () => { if (global.flushYTCache) global.flushYTCache(); return true; });
 
+ipcMain.handle('clear-sleep-cache', () => {
+    clearSleepCacheDir();
+    return true;
+});
+
+ipcMain.handle('precache-sleep-songs', async (event, items) => {
+    const token = ++sleepPrecacheToken;
+    if (!Array.isArray(items) || items.length === 0) return { cached: 0, total: 0, map: {} };
+    try { fs.mkdirSync(SLEEP_CACHE_DIR, { recursive: true }); } catch (e) {}
+
+    let cachedCount = 0;
+    const resultMap = {};
+    for (let i = 0; i < items.length; i++) {
+        if (token !== sleepPrecacheToken) break; // Superseded or cleared
+        const item = items[i];
+        if (!item || !item.key) continue;
+        const safeName = String(item.key).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
+        const destPath = path.join(SLEEP_CACHE_DIR, `${safeName}.m4a`);
+
+        // Reuse already downloaded file in this session
+        const existing = sleepDiskCache.get(item.key);
+        if (existing && fs.existsSync(existing) && fs.statSync(existing).size > 1024) {
+            cachedCount++;
+            resultMap[item.key] = existing;
+            continue;
+        }
+
+        const sourceUrl = item.ytId
+            ? `http://127.0.0.1:${ytStreamPort}/${encodeURIComponent(item.ytId)}`
+            : item.url;
+        if (!sourceUrl || !sourceUrl.startsWith('http')) continue;
+
+        try {
+            await fastDownload(sourceUrl, destPath, false, null);
+            if (token !== sleepPrecacheToken) {
+                try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch (e) {}
+                break;
+            }
+            if (fs.existsSync(destPath) && fs.statSync(destPath).size > 1024) {
+                sleepDiskCache.set(item.key, destPath);
+                if (item.ytId) sleepDiskCache.set(item.ytId, destPath);
+                resultMap[item.key] = destPath;
+                cachedCount++;
+                console.log(`[Sleep Cache OK] ${item.key} -> ${destPath}`);
+            }
+        } catch (err) {
+            console.warn(`[Sleep Cache Skip] ${item.key}:`, err.message);
+            try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch (e) {}
+        }
+
+        // Small spacing between uncached downloads so we don't spam YouTube
+        if (i < items.length - 1 && token === sleepPrecacheToken) {
+            await new Promise(r => setTimeout(r, 400));
+        }
+    }
+
+    return { cached: cachedCount, total: items.length, map: resultMap };
+});
+
 
 if (!gotTheLock) {
   app.quit(); 
@@ -250,6 +378,9 @@ if (!gotTheLock) {
       ]
     });
     
+    // Clean up any stale Sleep Timer cache from a previous crashed session
+    clearSleepCacheDir();
+
     // Destroy poisoned cookies for clean anonymous scraping
     const cookiePath = path.join(app.getPath('userData'), 'yt-cookies.json');
     if (fs.existsSync(cookiePath)) {
@@ -272,10 +403,9 @@ if (!gotTheLock) {
     const globalYtMusic = new YTMusic();
     let isGlobalYtReady = false;
 
-    // ── 1. The YT Music Scraper (Moved to backend to stop red header errors) ──
+    // ── 1. The YT Music Scraper (Direct paginated browse parser for accurate artist names + >100 songs) ──
     ipcMain.handle('get-yt-playlist', async (event, rawId) => {
         try {
-            // 🔥 THE BYPASS: Clean the ID. Strip 'VL' prefix that breaks APIs
             let playlistId = rawId;
             if (playlistId.startsWith('VL')) playlistId = playlistId.substring(2);
 
@@ -283,7 +413,115 @@ if (!gotTheLock) {
                 await globalYtMusic.initialize();
                 isGlobalYtReady = true;
             }
-            return await globalYtMusic.getPlaylist(playlistId);
+
+            const browseId = 'VL' + playlistId;
+            const data = await globalYtMusic.constructRequest('browse', { browseId });
+
+            // Extract playlist title from header
+            let title = null;
+            const findTitle = (o) => {
+                if (!o || typeof o !== 'object' || title) return;
+                if (o.musicResponsiveHeaderRenderer?.title?.runs) {
+                    title = o.musicResponsiveHeaderRenderer.title.runs.map(r => r.text).join('');
+                    return;
+                }
+                if (o.musicDetailHeaderRenderer?.title?.runs) {
+                    title = o.musicDetailHeaderRenderer.title.runs.map(r => r.text).join('');
+                    return;
+                }
+                for (const k of Object.keys(o)) findTitle(o[k]);
+            };
+            findTitle(data);
+
+            // Extract playlist shelf strictly (avoids suggested/recommended tracks below playlist)
+            let shelf = null;
+            const findShelf = (o) => {
+                if (!o || typeof o !== 'object' || shelf) return;
+                if (o.musicPlaylistShelfRenderer) {
+                    shelf = o.musicPlaylistShelfRenderer;
+                    return;
+                }
+                for (const k of Object.keys(o)) findShelf(o[k]);
+            };
+            findShelf(data);
+
+            if (!shelf || !Array.isArray(shelf.contents)) return null;
+
+            const getContToken = (arr) => {
+                for (const c of (arr || [])) {
+                    const tok = c?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+                    if (tok) return tok;
+                }
+                return null;
+            };
+
+            const rows = shelf.contents.map(c => c.musicResponsiveListItemRenderer).filter(Boolean);
+            let contToken = getContToken(shelf.contents);
+            let pageCount = 1;
+
+            while (contToken && pageCount < 50) {
+                pageCount++;
+                const nextData = await globalYtMusic.constructRequest('browse', { continuation: contToken });
+                const contItems = (nextData.onResponseReceivedActions || [])
+                    .flatMap(a => a.appendContinuationItemsAction?.continuationItems || []);
+                rows.push(...contItems.map(c => c.musicResponsiveListItemRenderer).filter(Boolean));
+                contToken = getContToken(contItems);
+            }
+
+            const stripTopic = (s) => (s || '')
+                .replace(/\s*[-–—•·|]\s*topic\b/gi, '')
+                .replace(/\s*\(\s*topic\s*\)|\s*\[\s*topic\s*\]/gi, '')
+                .trim();
+
+            const songs = rows.map(item => {
+                const videoId = item.playlistItemData?.videoId
+                    || item.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId;
+                if (!videoId) return null;
+
+                const cols = item.flexColumns || [];
+                const songTitle = (cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [])
+                    .map(r => r.text).join('').trim();
+                if (!songTitle) return null;
+
+                const col1Runs = cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+                // Prefer explicit artist browse endpoints; fallback to text before "•" separator
+                let artistNames = col1Runs
+                    .filter(r => r.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType === 'MUSIC_PAGE_TYPE_ARTIST')
+                    .map(r => stripTopic(r.text))
+                    .filter(Boolean);
+                if (artistNames.length === 0) {
+                    const beforeDot = [];
+                    for (const r of col1Runs) {
+                        const txt = (r.text || '').trim();
+                        if (txt === '•' || txt === '·') break;
+                        if (txt && !/^[,&]$/.test(txt)) beforeDot.push(stripTopic(txt));
+                    }
+                    artistNames = beforeDot.filter(Boolean);
+                }
+                const finalArtists = artistNames.length > 0 ? artistNames : ['Unknown Artist'];
+
+                const thumbs = item.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+                let thumbUrl = thumbs.length > 0 ? thumbs[thumbs.length - 1].url : `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+                // Upgrade tiny YT Music square thumbnails (e.g. w120-h120) to crisp high-res square art
+                if (thumbUrl.includes('googleusercontent.com') && /=w\d+-h\d+/.test(thumbUrl)) {
+                    thumbUrl = thumbUrl.replace(/=w\d+-h\d+/, '=w544-h544');
+                }
+
+                return {
+                    name: songTitle,
+                    artists: finalArtists.map(a => ({ name: a })),
+                    thumbnails: [{ url: thumbUrl }],
+                    ytId: videoId
+                };
+            }).filter(Boolean);
+
+            if (songs.length === 0) return null;
+
+            return {
+                title: title || 'YouTube Playlist',
+                name: title || 'YouTube Playlist',
+                songs
+            };
         } catch (e) {
             console.warn('ytmusic-api playlist fetch failed:', e.message);
             return null;
@@ -319,7 +557,7 @@ if (!gotTheLock) {
                 // Filter out any null entries caused by deleted videos
                 songs: result.entries.filter(entry => entry && entry.title).map(entry => ({
                     name:       entry.title,
-                    artists:    [{ name: entry.uploader || entry.channel || 'Unknown Artist' }],
+                    artists:    [{ name: (entry.uploader || entry.channel || 'Unknown Artist').replace(/\s*[-–—•·|]\s*topic\b/gi, '').replace(/\s*\(\s*topic\s*\)|\s*\[\s*topic\s*\]/gi, '').trim() || 'Unknown Artist' }],
                     thumbnails: [{ url: entry.thumbnail || `https://i.ytimg.com/vi/${entry.id}/hqdefault.jpg` }],
                     ytId: entry.id
                 }))
@@ -339,121 +577,21 @@ if (!gotTheLock) {
             }
             const results = await globalYtMusic.searchSongs(query);
             
-            // 🔥 THE FIX: Block YouTube Shorts and snippets! 
-            // ytmusic-api returns duration in seconds. We filter out anything under 50s.
-            return results.filter(song => {
-                if (!song.duration) return true; // Pass it through if duration is hidden
-                return song.duration >= 50; 
+            // Block YouTube Shorts/snippets (<50s) and prioritize official audio-only YT Music SONG entries first
+            const filtered = results.filter(song => {
+                if (!song.duration) return true;
+                return song.duration >= 50;
+            });
+            return filtered.sort((a, b) => {
+                const aIsSong = a.type === 'SONG' ? 0 : 1;
+                const bIsSong = b.type === 'SONG' ? 0 : 1;
+                return aIsSong - bIsSong;
             });
             
         } catch (e) {
             console.error('ytmusic-api search failed:', e.message);
             return [];
         }
-    });
-
-    // ==========================================
-    // --- TASK 2: NATIVE C++ AI TRANSCRIPTION ---
-    // ==========================================
-    ipcMain.handle('transcribe-audio', async (event, audioPath) => {
-      let tempFilePath = null;
-      let tempWavPath = path.join(app.getPath('temp'), 'ai-audio-' + Date.now() + '.wav');
-
-      try {
-        let transcribePath = audioPath;
-
-        if (audioPath.startsWith('http')) {
-          console.log("Downloading online stream for AI transcription...");
-          tempFilePath = await downloadAudioToTemp(audioPath);
-          transcribePath = tempFilePath;
-        }
-
-        console.log("Starting DIRECT ASYNC C++ Whisper transcription for:", transcribePath);
-
-        const cp = require('child_process');
-        const util = require('util');
-        const execAsync = util.promisify(cp.exec);
-        
-        let ffmpegPath = 'ffmpeg';
-        try { 
-            let rawFfmpeg = require('ffmpeg-static'); 
-            if (rawFfmpeg.includes('app.asar')) {
-                rawFfmpeg = rawFfmpeg.replace('app.asar', 'app.asar.unpacked');
-            }
-            ffmpegPath = rawFfmpeg.replace(/\\/g, '/');
-        } catch(e) {}
-        
-        let whisperFolder = path.join(__dirname, 'node_modules', 'whisper-node', 'lib', 'whisper.cpp');
-        if (whisperFolder.includes('app.asar')) {
-            whisperFolder = whisperFolder.replace('app.asar', 'app.asar.unpacked');
-        }
-        let mainExe = path.join(whisperFolder, 'whisper-cli.exe');
-        
-        if (!fs.existsSync(mainExe)) {
-            mainExe = path.join(whisperFolder, 'main.exe');
-        }
-        
-        
-
-        const modelPath = path.join(whisperFolder, 'models', 'ggml-tiny.en.bin');
-
-        if (!fs.existsSync(mainExe)) {
-            throw new Error("whisper-cli.exe not found! Make sure you pasted the files into the whisper.cpp folder.");
-        }
-
-        console.log("Converting audio to 16kHz WAV format (Async)...");
-        await execAsync(`"${ffmpegPath}" -y -i "${transcribePath}" -ar 16000 -ac 1 -c:a pcm_s16le "${tempWavPath}"`);
-
-        console.log("Running AI Engine (Async)...");
-        let output;
-        
-        try {
-            const { stdout } = await execAsync(`"${mainExe}" -m "${modelPath}" -f "${tempWavPath}"`, { 
-                maxBuffer: 1024 * 1024 * 10 
-            });
-            output = stdout.toString();
-        } catch (execErr) {
-            let errMessage = execErr.message;
-            if (execErr.stdout) errMessage += "\nSTDOUT: " + execErr.stdout.toString();
-            if (execErr.stderr) errMessage += "\nSTDERR: " + execErr.stderr.toString();
-            throw new Error("AI Execution Failed: " + errMessage);
-        }
-
-        let lrcText = "";
-        const lines = output.split('\n');
-        lines.forEach(line => {
-            let match = line.match(/\[(\d{2}):(\d{2}):(\d{2})\.(\d{3})\s*-->.*?\](.*)/);
-            if (match) {
-                let h = parseInt(match[1]);
-                let m = parseInt(match[2]);
-                let s = parseFloat(match[3] + '.' + match[4]);
-                
-                let totalMin = (h * 60) + m;
-                let mStr = totalMin.toString().padStart(2, '0');
-                let sStr = s.toFixed(2).padStart(5, '0');
-                let text = match[5].trim();
-                
-                if (text && !text.includes('[BLANK_AUDIO]')) {
-                    lrcText += `[${mStr}:${sStr}] ${text}\n`;
-                }
-            }
-        });
-
-        if (!lrcText.trim()) throw new Error("AI completed but no speech was detected.");
-
-        return { status: 'success', lrc: lrcText };
-
-      } catch (error) {
-        console.error("AI Transcription Error:", error);
-        return { status: 'error', success: false, error: "AI Engine failed", details: error.message };
-      } finally {
-        if (fs.existsSync(tempWavPath)) {
-            try { fs.unlinkSync(tempWavPath); } catch(e) {}
-        }
-        if (tempFilePath && fs.existsSync(tempFilePath)) {
-            try { fs.unlinkSync(tempFilePath); } catch(e) {}
-        }
-      }
     });
 
     // ==========================================
@@ -467,7 +605,7 @@ if (!gotTheLock) {
 
     ipcMain.handle('download-song-with-metadata', async (event, songInfo) => {
         const { dialog } = require('electron');
-        const defaultPath = path.join(app.getPath('downloads'), `${songInfo.title} - ${songInfo.artist}.mp3`.replace(/[\\/:*?"<>|]/g, ''));
+        const defaultPath = path.join(app.getPath('downloads'), `${songInfo.artist} - ${songInfo.title}.mp3`.replace(/[\\/:*?"<>|]/g, ''));
         const { canceled, filePath } = await dialog.showSaveDialog(win, {
             title: 'Save Song',
             defaultPath: defaultPath,
@@ -577,16 +715,57 @@ if (!gotTheLock) {
                 try { fs.unlinkSync(tempThumbPath); } catch(e) {}
             }
 
-            return { success: true };
+            return { success: true, filePath };
         } catch (error) {
             console.error("Download Error:", error);
             return { success: false, error: error.message };
         }
     });
 
+    ipcMain.handle('reveal-in-folder', (event, targetPath) => {
+        const { shell } = require('electron');
+        if (targetPath && fs.existsSync(targetPath)) {
+            shell.showItemInFolder(targetPath);
+            return true;
+        }
+        return false;
+    });
+
+    ipcMain.handle('sleep-timer-action', (event, action) => {
+        const { execFile } = require('child_process');
+        if (action === 'close') {
+            app.quit();
+            return { success: true };
+        }
+        if (action === 'sleep') {
+            if (process.platform === 'win32') {
+                execFile('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], (err) => {
+                    if (err) console.warn('[Sleep Timer] Sleep failed:', err.message);
+                });
+                return { success: true };
+            }
+        }
+        if (action === 'shutdown') {
+            if (process.platform === 'win32') {
+                execFile('shutdown', ['/s', '/t', '15'], (err) => {
+                    if (err) console.warn('[Sleep Timer] Shutdown failed:', err.message);
+                });
+                return { success: true };
+            }
+        }
+        return { success: false };
+    });
+
     win = new BrowserWindow({
-      width: 1250, height: 850, autoHideMenuBar: true, title: "Pro Media Player", icon: __dirname + '/icon.ico',
+      width: 1250, height: 850, autoHideMenuBar: true, title: "Pro Media Player", icon: path.join(__dirname, 'icon.ico'),
       webPreferences: { nodeIntegration: true, contextIsolation: false, webSecurity: false }
+    });
+    win.removeMenu();
+    win.webContents.on('before-input-event', (event, input) => {
+      if (input.type === 'keyDown' && input.control && input.shift && input.key.toLowerCase() === 'i') {
+        win.webContents.toggleDevTools();
+        event.preventDefault();
+      }
     });
 
     // AUTO UPDATER
@@ -604,7 +783,7 @@ if (!gotTheLock) {
     });
 
     // LOAD THE UI
-    win.loadFile('index.html');
+    win.loadFile(path.join(__dirname, 'local', 'index.html'));
     powerSaveBlocker.start('prevent-app-suspension'); 
 
     win.webContents.on('did-finish-load', () => {
@@ -635,7 +814,7 @@ if (!gotTheLock) {
   }); // <-- THIS is where app.whenReady() actually closes!
 } // <-- THIS is where the else block closes!
 
-app.on('will-quit', () => globalShortcut.unregisterAll());
+app.on('will-quit', () => { globalShortcut.unregisterAll(); clearSleepCacheDir(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 
 // For macOS file opening

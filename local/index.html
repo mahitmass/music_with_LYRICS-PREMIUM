@@ -133,7 +133,7 @@
             <img src="https://music.youtube.com/img/favicon_144.png" id="pl-detail-img">
             <div class="pl-info">
                 <h1 id="pl-detail-title">Loading Playlist...</h1>
-                <p>YouTube Music Sync • <span id="pl-track-count">0</span> tracks</p>
+                <p><span id="pl-subtitle-label">YouTube Music Sync</span> • <span id="pl-track-count">0</span> tracks</p>
                 <div class="pl-actions" id="pl-actions">
                   <button class="yt-btn-primary" onclick="playEntirePlaylist()"><span class="material-icons-round">play_arrow</span> Play All</button>
                   <button class="yt-btn-secondary pl-secondary-btn" onclick="shuffleEntirePlaylist()"><span class="material-icons-round">shuffle</span> Shuffle</button>
@@ -179,7 +179,6 @@
             <span class="material-icons-round tool-btn" onmousedown="startSync(0.2)" onmouseup="stopSync()" onmouseleave="stopSync()">add</span>
           </div>
           
-          <span class="material-icons-round tool-btn" id="btn-ai-sync" onclick="triggerManualAIGeneration()" title="AI Auto-Sync (Fast)" style="display:none; color:var(--accent); text-shadow: 0 0 10px var(--accent);">auto_awesome</span>
           <span class="material-icons-round tool-btn" id="btn-sync" onclick="toggleSyncUI()" title="Adjust Sync">timer</span>
           <span class="material-icons-round tool-btn" id="btn-retry" onclick="triggerRetryUI()" title="Retry Alternative Lyrics (R)">sync</span>
           <span class="material-icons-round tool-btn" id="btn-nolyrics" onclick="toggleNoLyrics()" title="Disable Lyrics (X)">block</span>
@@ -214,11 +213,70 @@
         
         <div style="position: relative;">
             <span class="material-icons-round ctrl-icon" id="options-trigger" onclick="toggleMenu()" title="More Options">more_vert</span>
-            <div id="track-options-dropdown" class="dropdown-content" style="display: none; position: absolute; bottom: 40px; left: 50%; transform: translateX(-50%); min-width: 160px; z-index: 60; border: 1px solid #333; border-radius: 8px; background: #222;">
-              <a onclick="shareTrack()">Share Link</a>
-              <a onclick="window.openEnhancedShortcutsWindow()"><span class="material-icons-round">keyboard</span>Shortcuts & Help</a>              
-              <a onclick="downloadTrack()">Download MP3</a>
-              <a onclick="saveToPlaylist()">Save to Playlist</a>
+            <div id="track-options-dropdown" class="dropdown-content options-slider-wrap" style="display: none;">
+              <div class="options-slider-track" id="options-slider-track">
+                <!-- Page 1: Main Options -->
+                <div class="options-page options-page-main">
+                  <a class="options-sleep-entry" onclick="openSleepTimerPanel(event)">
+                    <span style="display:flex; align-items:center; gap:8px;">
+                      <span class="material-icons-round" style="font-size:17px;">bedtime</span>
+                      <span>Sleep Timer</span>
+                    </span>
+                    <span style="display:flex; align-items:center; gap:4px;">
+                      <span id="sleep-timer-badge" class="sleep-badge" style="display:none;"></span>
+                      <span class="material-icons-round" style="font-size:18px; opacity:0.7;">chevron_right</span>
+                    </span>
+                  </a>
+                  <a onclick="shareTrack()">Share Link</a>
+                  <a class="options-icon-link" onclick="window.openEnhancedShortcutsWindow()"><span class="material-icons-round" style="font-size:17px;">keyboard</span><span>Shortcuts & Help</span></a>
+                  <a id="opt-download-or-reveal" onclick="downloadTrack()">Download MP3</a>
+                  <a onclick="saveToPlaylist()" style="border-bottom:none;">Save to Playlist</a>
+                </div>
+
+                <!-- Page 2: Sleep Timer Panel -->
+                <div class="options-page options-page-sleep" onclick="event.stopPropagation()">
+                  <div class="sleep-header">
+                    <span class="material-icons-round sleep-back-btn" onclick="closeSleepTimerPanel(event)" title="Back">chevron_left</span>
+                    <span class="sleep-title">Sleep Timer</span>
+                    <button type="button" id="sleep-clear-btn" class="sleep-clear-btn" onclick="clearSleepTimer(event)" style="display:none;">Off</button>
+                  </div>
+
+                  <div class="sleep-group">
+                    <div class="sleep-label">TIME (MINS)</div>
+                    <div class="sleep-stepper" id="sleep-time-stepper">
+                      <button type="button" class="sleep-step-btn" onclick="stepSleepTime(-0.5, event)">−</button>
+                      <div class="sleep-step-val" id="sleep-time-val">0m</div>
+                      <button type="button" class="sleep-step-btn" onclick="stepSleepTime(0.5, event)">+</button>
+                    </div>
+                  </div>
+
+                  <div class="sleep-group">
+                    <div class="sleep-label">SONGS AFTER CURRENT</div>
+                    <div class="sleep-stepper" id="sleep-songs-stepper">
+                      <button type="button" class="sleep-step-btn" onclick="stepSleepSongs(-1, event)">−</button>
+                      <div class="sleep-step-val" id="sleep-songs-val">0</div>
+                      <button type="button" class="sleep-step-btn" onclick="stepSleepSongs(1, event)">+</button>
+                    </div>
+                  </div>
+
+                  <button type="button" class="sleep-end-btn" id="sleep-end-btn" onclick="toggleSleepEndOption(event)">End of Song</button>
+
+                  <div class="sleep-action-wrap" id="sleep-action-wrap">
+                    <div class="sleep-action-hint" id="sleep-action-hint">What to do after timer ends</div>
+                    <div class="sleep-action-row">
+                      <button type="button" class="sleep-action-chip" data-action="pause" onclick="selectSleepAction('pause', event)" title="Pause playback">Pause</button>
+                      <button type="button" class="sleep-action-chip" data-action="close" onclick="selectSleepAction('close', event)" title="Close app">Close</button>
+                      <button type="button" class="sleep-action-chip" data-action="sleep" onclick="selectSleepAction('sleep', event)" title="Sleep PC">Sleep</button>
+                      <button type="button" class="sleep-action-chip" data-action="shutdown" onclick="selectSleepAction('shutdown', event)" title="Shutdown PC">Shut</button>
+                    </div>
+                  </div>
+
+                  <button type="button" class="sleep-confirm-btn" onclick="confirmSleepTimer(event)">
+                    <span class="material-icons-round" style="font-size:18px;">check</span>
+                    <span>OK</span>
+                  </button>
+                </div>
+              </div>
             </div>
         </div>
 

@@ -43,6 +43,147 @@ let swipeCooldown = false;
 let offlineSavedTime = 0;
 let isWaitingForNetwork = false;
 let wasPlayingBeforeOffline = false;
+let pendingResumeTime = 0;
+let pendingResumeSongKey = null;
+let lastSavedTrackKey = null;
+let lastSavedTrackTime = 0;
+let lastPosSaveAt = 0;
+
+window.cleanTopicText = function (str) {
+    if (!str || typeof str !== 'string') return str || '';
+    return str
+        .replace(/\s*[-–—•·|]\s*topic\b/gi, '')
+        .replace(/^\s*topic\s*[-–—•·|]\s*/i, '')
+        .replace(/\s*\(\s*topic\s*\)/gi, '')
+        .replace(/\s*\[\s*topic\s*\]/gi, '')
+        .replace(/\s*,\s*,/g, ',')
+        .replace(/^\s*,\s*|\s*,\s*$/g, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+};
+
+function updateOSSessionMetadata(s) {
+    if (!('mediaSession' in navigator) || !s) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+        title: cleanTopicText(s.t) || 'Unknown',
+        artist: cleanTopicText(s.a) || 'Unknown Artist',
+        artwork: s.cover && s.cover.startsWith('http') ? [{ src: s.cover, sizes: '512x512', type: 'image/jpeg' }] : []
+    });
+}
+
+function pickBestYTMusicMatch(results, targetTitle, targetArtist) {
+    if (!Array.isArray(results) || results.length === 0) return null;
+    const stripFeat = (str) => (str || '')
+        .replace(/\(?\s*\b(?:feat|ft|featuring)\.?\s+[^)\]]*\)?/gi, ' ')
+        .replace(/\[\s*\b(?:feat|ft|featuring)\.?\s+[^\]]*\]/gi, ' ');
+    const norm = (str) => stripFeat(typeof cleanTopicText === 'function' ? cleanTopicText(str || '') : (str || ''))
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const tNorm = norm(targetTitle);
+    const aNorm = (typeof cleanTopicText === 'function' ? cleanTopicText((targetArtist || '').split(',')[0]) : (targetArtist || '').split(',')[0])
+        .toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    const tTokens = tNorm.split(' ').filter(Boolean);
+    const tTokenSet = new Set(tTokens);
+
+    const candidates = results.filter(item => {
+        const id = item.videoId || (item.id && typeof item.id === 'string' ? item.id : null);
+        return id && !sessionStorage.getItem(id + '_failed');
+    });
+    if (candidates.length === 0) return null;
+
+    let best = candidates[0];
+    let bestScore = -1e9;
+    for (const item of candidates) {
+        const iTitle = norm(item.name || item.title || '');
+        const iArtist = (typeof cleanTopicText === 'function' ? cleanTopicText(item.artist?.name || (Array.isArray(item.artists) ? item.artists.map(a => a.name).join(' ') : '')) : (item.artist?.name || ''))
+            .toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+        let score = 0;
+
+        if (item.type === 'SONG') score += 40;
+
+        if (iTitle && tNorm && iTitle === tNorm) {
+            score += 200;
+        } else if (iTitle && tNorm && iTitle.includes(tNorm)) {
+            const extraTokens = iTitle.split(' ').filter(tok => tok && !tTokenSet.has(tok));
+            score += 120 - extraTokens.length * 15;
+        } else if (iTitle && tNorm && tNorm.includes(iTitle)) {
+            score += 70;
+        } else if (tTokens.length > 0 && iTitle) {
+            const iTokenSet = new Set(iTitle.split(' ').filter(Boolean));
+            const overlap = tTokens.filter(tok => iTokenSet.has(tok)).length;
+            score += overlap > 0 ? Math.round(60 * (overlap / tTokens.length)) : -200;
+        }
+
+        if (aNorm && iArtist && (iArtist === aNorm || iArtist.includes(aNorm) || aNorm.includes(iArtist))) {
+            score += 35;
+        }
+
+        if (score > bestScore) {
+            bestScore = score;
+            best = item;
+        }
+    }
+    return best;
+}
+
+function getResumeSongKey(s) {
+    if (!s) return null;
+    if (s.ytId) return 'yt::' + s.ytId;
+    if (s.isOnline) return 'on::' + ((s.t || '').trim().toLowerCase()) + '::' + ((s.a || '').trim().toLowerCase());
+    return 'loc::' + (s.p || '');
+}
+
+function saveResumePosition(s, t, force = false) {
+    if (!s || typeof t !== 'number' || !isFinite(t) || t < 0) return;
+    const key = getResumeSongKey(s);
+    if (!key) return;
+    const now = Date.now();
+    if (!force && key === lastSavedTrackKey && now - lastPosSaveAt < 900) return;
+    lastSavedTrackKey = key;
+    lastSavedTrackTime = t;
+    lastPosSaveAt = now;
+    try { localStorage.setItem('savedPlaybackPos', JSON.stringify({ key, time: t })); } catch (e) {}
+}
+
+function getSavedResumeTime(s) {
+    if (!s) return 0;
+    const key = getResumeSongKey(s);
+    if (pendingResumeSongKey === key && pendingResumeTime > 0) return pendingResumeTime;
+    if (lastSavedTrackKey === key && lastSavedTrackTime > 0) return lastSavedTrackTime;
+    try {
+        const stored = JSON.parse(localStorage.getItem('savedPlaybackPos') || 'null');
+        if (stored && stored.key === key && stored.time > 0) return stored.time;
+    } catch (e) {}
+    return 0;
+}
+
+function armResumeForCurrentSong(s, t) {
+    if (!s || !(t > 0.5)) return;
+    pendingResumeSongKey = getResumeSongKey(s);
+    pendingResumeTime = t;
+    saveResumePosition(s, t, true);
+}
+
+function isSongSleepCached(s) {
+    if (!s || !s.isOnline || !window.sleepCachedPaths) return false;
+    const key = s.ytId || `${(s.t || '').trim().toLowerCase()}::${(s.a || '').trim().toLowerCase()}`;
+    const p = window.sleepCachedPaths[key];
+    if (!p) return false;
+    try { return fs.existsSync(p); } catch (e) { return false; }
+}
+
+function hasBufferedAhead(audioEl, seconds = 1.5) {
+    if (!audioEl || !audioEl.buffered) return false;
+    const ct = audioEl.currentTime || 0;
+    for (let i = 0; i < audioEl.buffered.length; i++) {
+        if (audioEl.buffered.start(i) <= ct + 0.5 && audioEl.buffered.end(i) > ct + seconds) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // ==========================================
 // --- API CONFIG ---
@@ -355,6 +496,16 @@ ipcRenderer.on('update-status', (event, message) => {
 
 // Download progress
 let lastDownloadToast = 0;
+let ytBotCooldownActiveUntil = 0;
+ipcRenderer.on('yt-bot-cooldown', () => {
+    ytBotCooldownActiveUntil = Date.now() + 20000;
+    const playerEl = document.getElementById('player');
+    if (playerEl) playerEl.pause();
+    if (typeof showToast === 'function') {
+        showToast('⏸ YouTube cooldown — paused to avoid spamming requests. Wait a few min or switch Wi-Fi/hotspot.');
+    }
+});
+
 ipcRenderer.on('download-progress', (event, percent) => {
     if (typeof showToast === 'function' && Date.now() - lastDownloadToast > 1000) {
         showToast(`Downloading: ${percent}%`);
@@ -448,12 +599,40 @@ function shuffleRemaining() {
 // ==========================================
 function safePlay(url) {
     const audio = document.getElementById('player');
+    const curSong = typeof queue !== 'undefined' ? queue[curIdx] : null;
+    const targetKey = getResumeSongKey(curSong);
+    const shouldResume = curSong && pendingResumeSongKey === targetKey && pendingResumeTime > 0.5;
+    const resumeAt = shouldResume ? pendingResumeTime : 0;
+
     audio.pause();
     audio.removeAttribute('src');
     if (!url || url.trim() === '') return false;
     audio.preload = "auto";
     audio.src = url;
     audio.load();
+
+    if (shouldResume) {
+        const fmt = sec => `${Math.floor(sec / 60)}:${Math.floor(sec % 60).toString().padStart(2, '0')}`;
+        const cTimeEl = document.getElementById('c-time');
+        if (cTimeEl) cTimeEl.innerText = fmt(resumeAt);
+
+        const applySeek = () => {
+            if (pendingResumeSongKey !== targetKey || pendingResumeTime <= 0.5) return;
+            const maxSeek = audio.duration && isFinite(audio.duration) ? Math.max(0, audio.duration - 0.5) : resumeAt;
+            const clamped = Math.min(resumeAt, maxSeek);
+            try { audio.currentTime = clamped; } catch (e) {}
+            pendingResumeTime = 0;
+            pendingResumeSongKey = null;
+        };
+        const onReady = () => {
+            applySeek();
+            audio.removeEventListener('loadedmetadata', onReady);
+            audio.removeEventListener('canplay', onReady);
+        };
+        audio.addEventListener('loadedmetadata', onReady);
+        audio.addEventListener('canplay', onReady);
+    }
+
     let playPromise = audio.play();
     if (playPromise !== undefined) {
         playPromise.catch(e => { console.warn("Playback interrupted (safe to ignore if rapidly skipping)"); });
@@ -476,12 +655,16 @@ function tryPlayWithRetry(song, attempt) {
     audio.onerror = async () => {
         if (!navigator.onLine) {
             console.warn("Saavn Audio failed because Wi-Fi disconnected. Blocking skip.");
+            const savedT = audio.currentTime > 0.5 ? audio.currentTime : getSavedResumeTime(song);
             isWaitingForNetwork = true;
-            offlineSavedTime = audio.currentTime;
+            offlineSavedTime = savedT;
+            armResumeForCurrentSong(song, savedT);
             wasPlayingBeforeOffline = true;
             if (typeof showToast === 'function') showToast("📡 Offline. Waiting for connection...");
             return; // <--- EXIT IMMEDIATELY, DO NOT SKIP!
         }
+        const savedRetryT = audio.currentTime > 0.5 ? audio.currentTime : getSavedResumeTime(song);
+        armResumeForCurrentSong(song, savedRetryT);
         if (isCircuitBreakerActive) return;
         console.log("Stream failed, Retrying... Attempt:", attempt + 1);
         try {
@@ -528,10 +711,11 @@ function play(i) {
     curIdx = i;
     const s = queue[i];
 
-    if (typeof addToHistory === 'function') addToHistory(s);
+    const isSearchingStream = s.isOnline && !s.ytId && s.needsAudioStream && !s.p;
+    if (!isSearchingStream && typeof addToHistory === 'function') addToHistory(s);
 
-    document.getElementById('cur-t').innerText = s.t;
-    document.getElementById('cur-a').innerText = s.a;
+    document.getElementById('cur-t').innerText = cleanTopicText(s.t);
+    document.getElementById('cur-a').innerText = cleanTopicText(s.a);
 
     // Wake visualizer on every new song
     isDrawingWaveform = false;
@@ -553,6 +737,20 @@ function play(i) {
             if (typeof fallbackArt === 'function') fallbackArt(s.t || 'Unknown');
         }
 
+        // ── SLEEP TIMER OFFLINE CACHE CHECK (for non-YT online URLs too!) ──
+        const sleepKey = s.ytId || (s.isOnline ? `${(s.t || '').trim().toLowerCase()}::${(s.a || '').trim().toLowerCase()}` : null);
+        const sleepCachedFile = sleepKey && window.sleepCachedPaths ? window.sleepCachedPaths[sleepKey] : null;
+        if (!s.ytId && sleepCachedFile && fs.existsSync(sleepCachedFile)) {
+            const localAudio = document.getElementById('player');
+            if (localAudio) { localAudio.pause(); localAudio.removeAttribute('src'); }
+            if (typeof showToast === 'function') showToast(`▶ ${cleanTopicText(s.t)} (offline cache)`);
+            safePlay(encodeURI(`file://${sleepCachedFile.replace(/\\/g, '/')}`).replace(/#/g, '%23').replace(/\?/g, '%3F'));
+            updateOSSessionMetadata(s);
+            if (typeof getLyrics === 'function') getLyrics(s);
+            if (typeof startListeningSession === 'function') startListeningSession(s);
+            return;
+        }
+
         // 🔥 YOUTUBE: Direct stream via internal Node server!
         if (s.ytId) {
             const localAudio = document.getElementById('player');
@@ -570,14 +768,23 @@ function play(i) {
                 // If YouTube kills the stream (age-restricted/blocked), automatically search for an alternative!
                 const recoveryKey = s.ytId + '_failed';
                 localAudio.onerror = () => {
+                    const savedT = localAudio.currentTime > 0.5 ? localAudio.currentTime : getSavedResumeTime(s);
+                    if (Date.now() < ytBotCooldownActiveUntil) {
+                        armResumeForCurrentSong(s, savedT);
+                        return; // Stop skipping/searching while YouTube is cooling down!
+                    }
                     if (!navigator.onLine) {
+                        if (hasBufferedAhead(localAudio, 1.0)) return;
                         console.warn("YouTube stream failed because Wi-Fi disconnected. Blocking skip.");
                         isWaitingForNetwork = true;
-                        offlineSavedTime = localAudio.currentTime;
+                        offlineSavedTime = savedT;
+                        armResumeForCurrentSong(s, savedT);
                         wasPlayingBeforeOffline = true;
                         if (typeof showToast === 'function') showToast("📡 Offline. Waiting for connection...");
                         return; // <--- EXIT IMMEDIATELY, DO NOT SKIP!
                     }
+                    // Preserve exact timestamp across 4hr URL expiry / retry / alternative stream recovery!
+                    armResumeForCurrentSong(s, savedT);
                     // ── GLOBAL SPIRAL BREAKER: max 3 consecutive stream failures ──
                     const failCount = parseInt(sessionStorage.getItem('yt_fail_count') || '0') + 1;
                     sessionStorage.setItem('yt_fail_count', failCount);
@@ -613,7 +820,24 @@ function play(i) {
                 };
 
                 safePlay(s.p);
-                sessionStorage.setItem('yt_fail_count', '0');
+                // Auto-detect already-poisoned Short/clip IDs (<45s) and recover the full audio-only song
+                if (!/skit|intro|outro|interlude/i.test(s.t || '') && !sessionStorage.getItem('short_checked_' + s.ytId)) {
+                    const badShortId = s.ytId;
+                    const checkShortDur = () => {
+                        if (queue[curIdx] !== s || s.ytId !== badShortId) return;
+                        if (audio.duration > 0 && audio.duration < 45 && navigator.onLine && Date.now() >= ytBotCooldownActiveUntil) {
+                            console.warn(`[Short Guard] ${s.t} (${badShortId}) is only ${Math.round(audio.duration)}s — searching full track!`);
+                            sessionStorage.setItem('short_checked_' + badShortId, '1');
+                            sessionStorage.setItem(badShortId + '_failed', 'true');
+                            s.ytId = null;
+                            s.isYTPlaylist = true;
+                            s.needsAudioStream = true;
+                            s.p = '';
+                            play(curIdx);
+                        }
+                    };
+                    localAudio.addEventListener('loadedmetadata', checkShortDur, { once: true });
+                }
             };
 
             // Connect to our dynamic streaming server
@@ -626,38 +850,84 @@ function play(i) {
                 playYT(ytStreamPort);
             }
 
-            if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: s.t, artist: s.a, artwork: s.cover ? [{ src: s.cover, sizes: '512x512', type: 'image/jpeg' }] : [] });
+            updateOSSessionMetadata(s);
             if (typeof getLyrics === 'function') getLyrics(s);
             if (typeof startListeningSession === 'function') startListeningSession(s);
             return;
         }
 
-        // 🔥 NEW: UNFILTERED AUTO-RECOVERY FOR MISSING/BROKEN YT TRACKS
+        // 🔥 AUTO-RECOVERY: Prefer verified YouTube Music audio-only (SONG) tracks first, then fallback to raw YouTube video search
         if (s.isYTPlaylist && !s.ytId && s.needsAudioStream && !s.p) {
-            if (typeof showToast === 'function') showToast(`🔍 Searching global YouTube for: ${s.t}...`);
+            if (typeof showToast === 'function') showToast(`🔍 Finding audio track for: ${cleanTopicText(s.t)}...`);
 
             (async () => {
                 try {
-                    // We removed the strict "Music Category" filter.
-                    // This does a raw, open search just like you asked!
-                    const query = encodeURIComponent(s.t + ' ' + s.a);
+                    const cleanArtist = cleanTopicText(s.a || '');
+                    const cleanT = cleanTopicText(s.t || '');
+
+                    // 1. Try verified YouTube Music audio-only tracks (SONG) FIRST
+                    try {
+                        const ytmResults = await ipcRenderer.invoke('search-yt-music', `${cleanT} ${cleanArtist}`.trim());
+                        if (Array.isArray(ytmResults) && ytmResults.length > 0) {
+                            const bestAudio = pickBestYTMusicMatch(ytmResults, s.t, cleanArtist);
+                            if (bestAudio) {
+                                const audioId = bestAudio.videoId || bestAudio.id;
+                                s.ytId = audioId;
+                                s.isYTPlaylist = false;
+                                s.needsAudioStream = false;
+                                s.apiT = bestAudio.name || bestAudio.title || s.t;
+                                s.apiA = cleanTopicText(bestAudio.artist?.name || (Array.isArray(bestAudio.artists) ? bestAudio.artists.map(a => a.name).join(', ') : s.a));
+                                if (typeof saveState === 'function') saveState();
+                                play(curIdx);
+                                return;
+                            }
+                        }
+                    } catch (ytmErr) {
+                        console.warn('YT Music audio-only recovery failed, trying raw YT:', ytmErr.message);
+                    }
+
+                    // 2. Fallback to raw YouTube video search (filter out Shorts / <50s clips)
+                    const query = encodeURIComponent(`${cleanT} ${cleanArtist}`.trim());
                     const apiKey = typeof window !== 'undefined' && window.YOUTUBE_API_KEY ? window.YOUTUBE_API_KEY : YOUTUBE_API_KEY;
 
-                    // We pull the top 3 results just in case the first one is the broken one we just skipped
-                    const res = await fetch(`https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=3&q=${query}&key=${apiKey}`);
+                    const res = await fetch(`https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=6&q=${query}&key=${apiKey}`);
                     const data = await res.json();
 
                     if (data.items && data.items.length > 0) {
-                        let newId = null;
-                        let accurateItem = null; // 🔥 Track the actual video object
+                        const filteredItems = data.items.filter(item => {
+                            const vid = item.id?.videoId;
+                            if (!vid || sessionStorage.getItem(vid + '_failed')) return false;
+                            const vt = item.snippet?.title || '';
+                            if (/#shorts?\b|\bchallenge\b|\breaction\b|\bsnippet\b|\bteaser\b/i.test(vt)) return false;
+                            return true;
+                        });
 
-                        // Pick the very first result that we haven't already marked as 'failed'
-                        for (let item of data.items) {
-                            if (!sessionStorage.getItem(item.id.videoId + '_failed')) {
-                                newId = item.id.videoId;
-                                accurateItem = item; // 🔥 Save it
-                                break;
-                            }
+                        // Fetch exact durations so we never pick an 11s–45s Short
+                        let durMap = {};
+                        if (filteredItems.length > 0) {
+                            try {
+                                const ids = filteredItems.map(it => it.id.videoId).join(',');
+                                const dRes = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=contentDetails&id=${ids}&key=${apiKey}`);
+                                const dJson = await dRes.json();
+                                (dJson.items || []).forEach(v => {
+                                    const m = (v.contentDetails?.duration || '').match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+                                    if (m) {
+                                        durMap[v.id] = (parseInt(m[1] || '0', 10) * 3600) + (parseInt(m[2] || '0', 10) * 60) + parseInt(m[3] || '0', 10);
+                                    }
+                                });
+                            } catch (durErr) {}
+                        }
+
+                        let newId = null;
+                        let accurateItem = null;
+
+                        for (let item of filteredItems) {
+                            const vid = item.id.videoId;
+                            const dur = durMap[vid];
+                            if (dur !== undefined && dur < 50) continue; // Reject Shorts / tiny clips
+                            newId = vid;
+                            accurateItem = item;
+                            break;
                         }
 
                         if (newId) {
@@ -692,9 +962,9 @@ function play(i) {
             showToast(`Finding stream for: ${s.t}...`);
             (async () => {
                 try {
-                    const cleanArtist = (s.a || '').split(',')[0].trim();
-                    const cleanTitle = (s.t || '')
-                        .replace(/\(.*?\)|\[.*?\]/g, '')
+                    const cleanArtist = cleanTopicText((s.a || '').split(',')[0].trim());
+                    const cleanTitle = cleanTopicText(s.t || '')
+                        .replace(/\((?:official|audio|video|lyric|lyrics|hd|hq|4k|mv|visualizer)[^)]*\)|\[(?:official|audio|video|lyric|lyrics|hd|hq|4k|mv|visualizer)[^\]]*\]/gi, '')
                         .replace(/\b(official|video|audio|lyric|lyrics|hd|hq|4k)\b/gi, '')
                         .replace(/\s+/g, ' ').trim();
 
@@ -704,9 +974,8 @@ function play(i) {
                     try {
                         const ytResults = await ipcRenderer.invoke('search-yt-music', `${cleanTitle} ${cleanArtist}`);
                         if (ytResults && ytResults.length > 0) {
-                            // Pick the first result
-                            const best = ytResults[0];
-                            const newId = best.videoId || (best.id && typeof best.id === 'string' ? best.id : null);
+                            const best = pickBestYTMusicMatch(ytResults, cleanTitle, cleanArtist);
+                            const newId = best ? (best.videoId || (best.id && typeof best.id === 'string' ? best.id : null)) : null;
                             if (newId) {
                                 console.log(`[YT Music Fallback] Found: "${best.name || best.title}" (${newId})`);
                                 s.ytId = newId;
@@ -816,7 +1085,7 @@ function play(i) {
                         }
                         // We REMOVED saveState() here so it doesn't remember this URL!
                         safePlay(s.p);
-                        if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: s.t, artist: s.a, artwork: s.cover ? [{ src: s.cover, sizes: '512x512', type: 'image/jpeg' }] : [] });
+                        updateOSSessionMetadata(s);
                         if (typeof getLyrics === 'function') getLyrics(s);
                         if (typeof startListeningSession === 'function') startListeningSession(s);
                     } else {
@@ -846,7 +1115,7 @@ function play(i) {
         if (typeof extractAlbumArt === 'function') extractAlbumArt(s);
     }
 
-    if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: s.t, artist: s.a, artwork: s.cover ? [{ src: s.cover, sizes: '512x512', type: 'image/jpeg' }] : [] });
+    updateOSSessionMetadata(s);
     if (typeof getLyrics === 'function') getLyrics(s);
     if (typeof startListeningSession === 'function') startListeningSession(s);
 }
@@ -860,22 +1129,58 @@ function togglePlay() {
 
     if (!window.hasPlayedOnce) { window.hasPlayedOnce = true; if (typeof switchToPlayerView === 'function') switchToPlayerView(); }
 
+    const savedT = localAudio.currentTime > 0.5 ? localAudio.currentTime : getSavedResumeTime(s);
+    const hasSrc = Boolean(localAudio.src && !localAudio.src.endsWith('null'));
+
+    // If offline and we still have a loaded audio buffer, ALWAYS try playing from cache first!
+    if (!navigator.onLine && hasSrc) {
+        if (localAudio.paused) {
+            localAudio.play().catch(() => {
+                isWaitingForNetwork = true;
+                offlineSavedTime = savedT;
+                armResumeForCurrentSong(s, savedT);
+                wasPlayingBeforeOffline = true;
+                if (typeof showToast === 'function') showToast("📡 Offline. Waiting for connection...");
+            });
+        } else {
+            if (localAudio.currentTime > 0.5) saveResumePosition(s, localAudio.currentTime, true);
+            localAudio.pause();
+        }
+        return;
+    }
+
     // Detect if we just booted up and the saved YouTube URL has yesterday's dead port
     const isStaleYT = s.isOnline && s.ytId && s.p && typeof ytStreamPort !== 'undefined' && ytStreamPort && !s.p.includes(`:${ytStreamPort}/`);
 
-    // If audio source is missing, or needs an API fetch, or port is dead -> Fetch it seamlessly
-    if (!localAudio.src || localAudio.src.endsWith('null') || s.needsAudioStream || isStaleYT) {
+    // If audio source is missing, or needs an API fetch, or port is dead -> Fetch it seamlessly & resume at savedT!
+    if (!hasSrc || s.needsAudioStream || isStaleYT) {
+        if (savedT > 0.5) armResumeForCurrentSong(s, savedT);
         if (typeof play === 'function') play(curIdx);
         return;
     }
 
-    if (localAudio.paused) localAudio.play();
-    else localAudio.pause();
+    if (localAudio.paused) {
+        const playPromise = localAudio.play();
+        if (playPromise !== undefined) {
+            playPromise.catch(() => {
+                // Likely expired stream URL (e.g. paused for 4+ hrs): reload & resume at exact timestamp!
+                if (savedT > 0.5) armResumeForCurrentSong(s, savedT);
+                if (navigator.onLine && typeof play === 'function') play(curIdx);
+            });
+        }
+    } else {
+        if (localAudio.currentTime > 0.5) saveResumePosition(s, localAudio.currentTime, true);
+        localAudio.pause();
+    }
 }
 
 function advanceQueueToNext() {
-    if (curIdx + 1 < queue.length) { play(curIdx + 1); }
-    else {
+    pendingResumeTime = 0;
+    pendingResumeSongKey = null;
+    if (curIdx + 1 < queue.length) {
+        saveResumePosition(queue[curIdx + 1], 0, true);
+        play(curIdx + 1);
+    } else {
         audio.pause(); audio.currentTime = 0;
         document.getElementById('p-icon').innerText = 'play_arrow';
     }
@@ -897,11 +1202,25 @@ function playPrev() {
 // --- AUDIO EVENT LISTENERS ---
 // ==========================================
 audio.addEventListener('play', () => document.getElementById('p-icon').innerText = 'pause');
-audio.addEventListener('pause', () => document.getElementById('p-icon').innerText = 'play_arrow');
-audio.onended = () => { finalizeListeningSession('completed'); advanceQueueToNext(); };
+audio.addEventListener('pause', () => {
+    document.getElementById('p-icon').innerText = 'play_arrow';
+    const curS = typeof queue !== 'undefined' ? queue[curIdx] : null;
+    if (curS && audio.currentTime > 0.5) saveResumePosition(curS, audio.currentTime, true);
+});
+audio.onended = () => {
+    finalizeListeningSession('completed');
+    pendingResumeTime = 0;
+    pendingResumeSongKey = null;
+    const curS = typeof queue !== 'undefined' ? queue[curIdx] : null;
+    if (curS) saveResumePosition(curS, 0, true);
+    if (typeof handleSleepTimerOnSongEnd === 'function' && handleSleepTimerOnSongEnd()) return;
+    advanceQueueToNext();
+};
 
 audio.ontimeupdate = () => {
     if (!audio.duration) return;
+    const curS = typeof queue !== 'undefined' ? queue[curIdx] : null;
+    if (curS && audio.currentTime > 0.5) saveResumePosition(curS, audio.currentTime);
     document.getElementById('fill').style.width = (audio.currentTime / audio.duration) * 100 + '%';
     const fmt = s => `${Math.floor(s / 60)}:${Math.floor(s % 60).toString().padStart(2, '0')}`;
     document.getElementById('c-time').innerText = fmt(audio.currentTime);
@@ -941,9 +1260,13 @@ audio.addEventListener('waiting', () => {
     if (!navigator.onLine) {
         const s = typeof queue !== 'undefined' ? queue[curIdx] : null;
         if (s && s.isOnline && !isWaitingForNetwork) {
+            if (isSongSleepCached(s)) return; // Full file is saved on local disk — never pause while opening it!
+            if (hasBufferedAhead(audio, 1.5)) return; // Still has cached audio — keep playing!
+            const savedT = audio.currentTime > 0.5 ? audio.currentTime : getSavedResumeTime(s);
             console.warn("Buffer ran dry while offline. Pausing.");
             isWaitingForNetwork = true;
-            offlineSavedTime = audio.currentTime;
+            offlineSavedTime = savedT;
+            armResumeForCurrentSong(s, savedT);
             wasPlayingBeforeOffline = true;
             audio.pause();
             if (typeof showToast === 'function') showToast("📡 Buffer empty. Waiting for connection...");
@@ -955,19 +1278,9 @@ window.addEventListener('online', () => {
     if (isWaitingForNetwork && queue[curIdx]) {
         isWaitingForNetwork = false;
         if (typeof showToast === 'function') showToast("🌍 Internet restored! Reconnecting stream...");
-
-        // Wait for the new audio stream to buffer, then jump to the exact saved timestamp
-        const onAudioReady = () => {
-            audio.currentTime = offlineSavedTime;
-            if (wasPlayingBeforeOffline) {
-                let playPromise = audio.play();
-                if (playPromise !== undefined) playPromise.catch(() => { });
-            }
-            audio.removeEventListener('canplay', onAudioReady);
-        };
-        audio.addEventListener('canplay', onAudioReady);
-
-        // Force reload the current track to get a fresh connection
+        const curS = queue[curIdx];
+        const savedT = offlineSavedTime > 0.5 ? offlineSavedTime : getSavedResumeTime(curS);
+        if (savedT > 0.5) armResumeForCurrentSong(curS, savedT);
         play(curIdx);
     }
 });
@@ -1014,10 +1327,14 @@ if ('mediaSession' in navigator) {
 // --- BACKGROUND AUDIO PRELOADER ---
 // ==========================================
 async function preloadNextSong() {
+    if (!navigator.onLine) return;
+    if (Date.now() < ytBotCooldownActiveUntil) return;
+    if (typeof sleepTimerState !== 'undefined' && (sleepTimerState.mode === 'end' || (sleepTimerState.mode === 'songs' && sleepTimerState.songsLeft <= 0))) return;
     const nextIdx = curIdx + 1;
     if (nextIdx >= queue.length) return;
     if (lastPreloadedIdx === nextIdx) return;
     const nextSong = queue[nextIdx];
+    if (isSongSleepCached(nextSong)) { lastPreloadedIdx = nextIdx; return; }
 
     if (nextSong.isOnline && nextSong.ytId) {
         lastPreloadedIdx = nextIdx;
@@ -1136,7 +1453,7 @@ function filterQueue(query, targetId, isImmersive = false) {
     }
 
     html += `<div style="padding:15px 10px 5px; color:var(--accent); font-size:0.75rem; font-weight:bold; letter-spacing:1px; text-transform:uppercase; border-top:1px solid #333; margin-top:5px;">Global Online Search</div>`;
-    html += `<div id="${targetId}-online" style="max-height: 250px; overflow-y: auto; padding-right: 5px;"><div style="padding:15px; color:var(--dim); text-align:center; font-size: 0.85rem; display:flex; justify-content:center; align-items:center; gap:8px;"><span class="material-icons-round" style="animation: spin 1s linear infinite;">sync</span> Searching the world...</div></div>`;
+    html += `<div id="${targetId}-online" style="padding-right: 5px;"><div style="padding:15px; color:var(--dim); text-align:center; font-size: 0.85rem; display:flex; justify-content:center; align-items:center; gap:8px;"><span class="material-icons-round" style="animation: spin 1s linear infinite;">sync</span> Searching the world...</div></div>`;
 
     target.innerHTML = html;
     clearTimeout(searchTimeout);
@@ -1400,6 +1717,8 @@ function insertFilesAt(files, index) {
         let artist = "Unknown Artist", title = baseName;
         const dashIndex = baseName.indexOf('-');
         if (dashIndex !== -1) { artist = baseName.substring(0, dashIndex).trim(); title = baseName.substring(dashIndex + 1).trim(); }
+        artist = cleanTopicText(artist) || 'Unknown Artist';
+        title = cleanTopicText(title) || baseName;
         return { t: title, a: artist, p: fullPath };
     });
     if (news.length > 0) {
@@ -1552,8 +1871,18 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'MediaTrackNext') playNext();
     if (e.key === 'MediaTrackPrevious') playPrev();
     if (e.key === 'MediaPlayPause') togglePlay();
-    if (e.key === 'ArrowRight') { if (audio.duration) audio.currentTime = Math.min(audio.duration, audio.currentTime + 1.5); }
-    if (e.key === 'ArrowLeft') { if (audio.duration) audio.currentTime = Math.max(0, audio.currentTime - 1.5); }
+    if (e.key === 'ArrowRight') {
+        if (audio.duration) {
+            const step = e.repeat ? 1.2 : 5;
+            audio.currentTime = Math.min(audio.duration, audio.currentTime + step);
+        }
+    }
+    if (e.key === 'ArrowLeft') {
+        if (audio.duration) {
+            const step = e.repeat ? 1.2 : 5;
+            audio.currentTime = Math.max(0, audio.currentTime - step);
+        }
+    }
 });
 
 // ==========================================
@@ -1659,6 +1988,7 @@ window.addEventListener('load', () => {
 
     // 🔥 THE FINISH LINE: The exact millisecond the song actually outputs sound!
     audioEl.addEventListener('playing', () => {
+        sessionStorage.setItem('yt_fail_count', '0');
         if (isFullyLoaded) return;
         isFullyLoaded = true;
         targetBufferActual = 100; // Force it to finish the animation

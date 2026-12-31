@@ -13,6 +13,7 @@
 //       are declared in renderer.js as shared globals.
 
 let currentLoadedPlaylist = [];
+let activePlaylistLoadId = 0;
 
 // ==========================================
 // --- DUAL QUEUE SWITCHER ---
@@ -39,10 +40,6 @@ function switchQueueMode(mode) {
 // --- YOUTUBE PLAYLIST IMPORT MODAL ---
 // ==========================================
 window.importYTPlaylist = function () {
-    if (!window.isOnlineMode) {
-        if (typeof showToast === 'function') showToast("🌐 Please enable Online Mode to import YouTube playlists.");
-        return;
-    }
     let modal = document.createElement('div');
     modal.style.cssText = "position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.8);z-index:30000;display:flex;justify-content:center;align-items:center;backdrop-filter:blur(10px);";
     modal.innerHTML = `
@@ -133,14 +130,17 @@ async function preloadSidebarPlaylistNames() {
 // --- FETCH + OPEN YOUTUBE PLAYLIST ---
 // ==========================================
 async function openPlaylist(playlistId, titleName) {
+    const loadId = ++activePlaylistLoadId;
     lockPlaylistSection();
     document.body.classList.remove('player-mode');
     switchView('playlist');
     
     const titleEl = document.getElementById('pl-detail-title');
+    const subtitleEl = document.getElementById('pl-subtitle-label');
     const tracklistEl = document.getElementById('playlist-tracklist');
     
     if (titleEl) titleEl.innerText = titleName;
+    if (subtitleEl) subtitleEl.innerText = 'YouTube Music Sync';
     tracklistEl.innerHTML = `<div style="padding: 40px; text-align: center; color: var(--dim);"><span class="material-icons-round" style="animation: spin 1s linear infinite;">sync</span> Loading...</div>`;
 
     let playlistData = null;
@@ -174,31 +174,47 @@ async function openPlaylist(playlistId, titleName) {
         if (freshData && freshData.songs && freshData.songs.length > 0) {
             const resolvedName = freshData.name || freshData.title || titleName || "YouTube Playlist";
             
-            // ── STEP 3: COMPARE & UPDATE ──
-            // Only re-render if the track count changed (e.g., songs added/removed) 
-            // or if we never rendered from cache in the first place
-            if (!hasRenderedFromCache || freshData.songs.length !== playlistData.songs.length) {
+            const hasMetadataChanged = hasRenderedFromCache && (
+                freshData.songs.length !== playlistData.songs.length ||
+                freshData.songs.some((s, i) => {
+                    const prev = playlistData.songs[i];
+                    if (!prev) return true;
+                    const prevArtist = prev.artists ? prev.artists.map(a => a.name).join(', ') : '';
+                    const newArtist = s.artists ? s.artists.map(a => a.name).join(', ') : '';
+                    return s.ytId !== prev.ytId || s.name !== prev.name || newArtist !== prevArtist;
+                })
+            );
+
+            // Always save fresh data to cache even if user switched to another playlist
+            if (!hasRenderedFromCache || hasMetadataChanged) {
+                try {
+                    localStorage.setItem(_cacheKey, JSON.stringify({
+                        name: resolvedName, title: resolvedName,
+                        songs: freshData.songs,
+                        cachedAt: Date.now()
+                    }));
+                } catch (cacheErr) {
+                    console.warn('[Playlist Cache] Quota full, skipping cache save:', cacheErr);
+                }
+            }
+
+            // Ignore stale UI updates if user already opened another playlist / Local Favorites
+            if (loadId !== activePlaylistLoadId) return currentLoadedPlaylist;
+
+            if (!hasRenderedFromCache || hasMetadataChanged) {
                 console.log(`[Sync Complete] Playlist updated! Old: ${playlistData?.songs?.length || 0}, New: ${freshData.songs.length}`);
-                
-                // Save fresh data to cache
-                localStorage.setItem(_cacheKey, JSON.stringify({
-                    name: resolvedName, title: resolvedName,
-                    songs: freshData.songs,
-                    cachedAt: Date.now()
-                }));
-                
-                // Update the UI with the new tracks
                 renderPlaylistUI(freshData, resolvedName);
                 if (typeof showToast === 'function' && hasRenderedFromCache) showToast("🔄 Playlist synced with latest changes!");
             } else {
-                // Same track count, just remove the tiny spinning sync icon
+                // Same track count & metadata, just remove the tiny spinning sync icon
                 if (titleEl) titleEl.innerText = resolvedName;
             }
-        } else if (!hasRenderedFromCache) {
+        } else if (loadId === activePlaylistLoadId && !hasRenderedFromCache) {
             // Both fetches failed and we have no cache
             tracklistEl.innerHTML = `<div style="color: #ff4c4c; padding: 20px; text-align: center; font-weight: bold;">Failed to load. Is the playlist private, or did YouTube block access?</div>`;
         }
     } catch (e) {
+        if (loadId !== activePlaylistLoadId) return currentLoadedPlaylist;
         if (!hasRenderedFromCache) {
             tracklistEl.innerHTML = `<div style="color: #ff4c4c; padding: 20px; text-align: center;">Network Error while fetching playlist.</div>`;
         } else {
@@ -210,27 +226,85 @@ async function openPlaylist(playlistId, titleName) {
     return currentLoadedPlaylist;
 }
 
-// ── EXTRACTED HELPER FUNCTION (Add this right below openPlaylist) ──
-function renderPlaylistUI(playlistData, titleName) {
-    const titleEl = document.getElementById('pl-detail-title');
-    const tracklistEl = document.getElementById('playlist-tracklist');
-    const countEl = document.getElementById('pl-track-count');
-
-    const resolvedName = playlistData.name || playlistData.title || titleName || "YouTube Playlist";
-    if (titleEl) titleEl.innerText = resolvedName;
-    if (countEl) countEl.innerText = playlistData.songs.length;
-
-    currentLoadedPlaylist = playlistData.songs.map(song => {
+// ── SHARED SONG MAPPER & HEADLESS FETCHER (No UI/view switching!) ──
+function mapPlaylistSongs(rawSongs) {
+    return rawSongs.map(song => {
         let rawCover = song.thumbnails && song.thumbnails.length > 0 ? song.thumbnails[song.thumbnails.length - 1].url : '';
         let safeCover = rawCover.startsWith('http') ? rawCover : 'https://via.placeholder.com/230';
         let safeArtist = song.artists ? song.artists.map(a => a.name).join(', ') : 'Unknown';
+        if (typeof cleanTopicText === 'function') safeArtist = cleanTopicText(safeArtist) || 'Unknown';
         let cleanTitle = typeof smartCleanTitle === 'function' ? smartCleanTitle(song.name, safeArtist) : song.name;
-        
+        if (typeof cleanTopicText === 'function') cleanTitle = cleanTopicText(cleanTitle) || song.name;
         return {
             t: cleanTitle, rawTitle: song.name, a: safeArtist, p: '', cover: safeCover,
             isOnline: true, needsAudioStream: true, ytId: song.ytId, isYTPlaylist: true
         };
     });
+}
+
+async function fetchPlaylistSongsOnly(playlistId, titleName = 'YouTube Playlist') {
+    const _cacheKey = `yt-pl-cache-${playlistId}`;
+
+    // 1. Always sync fresh from YouTube first so newly added songs are included
+    if (typeof showToast === 'function') showToast(`⏳ Syncing "${titleName}"...`);
+
+    let freshData = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            freshData = await ipcRenderer.invoke('get-yt-playlist', playlistId);
+        } catch (e) {}
+        if (!freshData || !freshData.songs || freshData.songs.length === 0) {
+            try {
+                freshData = await ipcRenderer.invoke('get-yt-playlist-ytdlp', playlistId);
+            } catch (e) {}
+        }
+        if (freshData && Array.isArray(freshData.songs) && freshData.songs.length > 0) break;
+        if (attempt === 0) await new Promise(r => setTimeout(r, 800));
+    }
+
+    if (freshData && Array.isArray(freshData.songs) && freshData.songs.length > 0) {
+        const resolvedName = freshData.name || freshData.title || titleName;
+        try {
+            localStorage.setItem(_cacheKey, JSON.stringify({
+                name: resolvedName, title: resolvedName,
+                songs: freshData.songs,
+                cachedAt: Date.now()
+            }));
+        } catch (cacheErr) {
+            console.warn('[Playlist Cache] Quota full, skipping cache save:', cacheErr);
+        }
+        return { name: resolvedName, songs: mapPlaylistSongs(freshData.songs), fromCache: false };
+    }
+
+    // 2. Fallback to cache ONLY if YouTube sync failed (offline / blocked)
+    try {
+        const cached = JSON.parse(localStorage.getItem(_cacheKey));
+        if (cached && Array.isArray(cached.songs) && cached.songs.length > 0) {
+            if (typeof showToast === 'function') showToast(`⚠ Sync failed — using saved copy of "${titleName}"`);
+            return {
+                name: cached.name || cached.title || titleName,
+                songs: mapPlaylistSongs(cached.songs),
+                fromCache: true
+            };
+        }
+    } catch (e) {}
+
+    return null;
+}
+
+// ── EXTRACTED HELPER FUNCTION (Add this right below openPlaylist) ──
+function renderPlaylistUI(playlistData, titleName) {
+    const titleEl = document.getElementById('pl-detail-title');
+    const subtitleEl = document.getElementById('pl-subtitle-label');
+    const tracklistEl = document.getElementById('playlist-tracklist');
+    const countEl = document.getElementById('pl-track-count');
+
+    const resolvedName = playlistData.name || playlistData.title || titleName || "YouTube Playlist";
+    if (titleEl) titleEl.innerText = resolvedName;
+    if (subtitleEl) subtitleEl.innerText = 'YouTube Music Sync';
+    if (countEl) countEl.innerText = playlistData.songs.length;
+
+    currentLoadedPlaylist = mapPlaylistSongs(playlistData.songs);
 
     if (currentLoadedPlaylist.length > 0 && currentLoadedPlaylist[0].cover) {
         const detailImg = document.getElementById('pl-detail-img');
@@ -355,6 +429,125 @@ async function loadSaavnPlaylist(id, titleName) {
 // ==========================================
 // --- SIDEBAR PLAYLIST RENDERER ---
 // ==========================================
+let draggedPlaylistIdx = null;
+let playlistAutoScrollRaf = null;
+let playlistAutoScrollSpeed = 0;
+
+function stopPlaylistAutoScroll() {
+    playlistAutoScrollSpeed = 0;
+    if (playlistAutoScrollRaf) {
+        cancelAnimationFrame(playlistAutoScrollRaf);
+        playlistAutoScrollRaf = null;
+    }
+    const container = document.getElementById('sidebar-playlists');
+    if (container) container.classList.remove('drag-wall-top', 'drag-wall-bottom');
+}
+
+function updatePlaylistScrollWalls(container) {
+    if (!container) return;
+    const atTop = container.scrollTop <= 1;
+    const atBottom = container.scrollTop + container.clientHeight >= container.scrollHeight - 1;
+    container.classList.toggle('drag-wall-top', atTop && playlistAutoScrollSpeed < 0);
+    container.classList.toggle('drag-wall-bottom', atBottom && playlistAutoScrollSpeed > 0);
+}
+
+function runPlaylistAutoScroll() {
+    const container = document.getElementById('sidebar-playlists');
+    if (!container || draggedPlaylistIdx === null || playlistAutoScrollSpeed === 0) {
+        playlistAutoScrollRaf = null;
+        return;
+    }
+    container.scrollTop += playlistAutoScrollSpeed;
+    updatePlaylistScrollWalls(container);
+    playlistAutoScrollRaf = requestAnimationFrame(runPlaylistAutoScroll);
+}
+
+function clearPlaylistDragHighlights() {
+    document.querySelectorAll('#sidebar-playlists .playlist-link').forEach(el => {
+        el.style.boxShadow = '';
+    });
+}
+
+function playlistDragStart(e, idx) {
+    draggedPlaylistIdx = idx;
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('application/x-yt-playlist-idx', String(idx));
+    const sec = document.querySelector('.playlist-section');
+    if (sec) sec.classList.add('dragging-playlist');
+    setTimeout(() => { e.currentTarget.style.opacity = '0.35'; }, 0);
+}
+
+function playlistDragEnd(e) {
+    if (e && e.currentTarget) e.currentTarget.style.opacity = '1';
+    draggedPlaylistIdx = null;
+    stopPlaylistAutoScroll();
+    clearPlaylistDragHighlights();
+    const sec = document.querySelector('.playlist-section');
+    if (sec) sec.classList.remove('dragging-playlist');
+}
+
+function playlistDragOver(e) {
+    if (draggedPlaylistIdx === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+
+    const container = document.getElementById('sidebar-playlists');
+    if (container && container.scrollHeight > container.clientHeight) {
+        const cRect = container.getBoundingClientRect();
+        const edge = 52;
+        if (e.clientY < cRect.top + edge) {
+            const strength = Math.min(1, (cRect.top + edge - e.clientY) / edge);
+            playlistAutoScrollSpeed = -(2 + strength * 8);
+            if (!playlistAutoScrollRaf) playlistAutoScrollRaf = requestAnimationFrame(runPlaylistAutoScroll);
+        } else if (e.clientY > cRect.bottom - edge) {
+            const strength = Math.min(1, (e.clientY - (cRect.bottom - edge)) / edge);
+            playlistAutoScrollSpeed = 2 + strength * 8;
+            if (!playlistAutoScrollRaf) playlistAutoScrollRaf = requestAnimationFrame(runPlaylistAutoScroll);
+        } else {
+            playlistAutoScrollSpeed = 0;
+        }
+        updatePlaylistScrollWalls(container);
+    }
+
+    clearPlaylistDragHighlights();
+    const rect = e.currentTarget.getBoundingClientRect();
+    e.currentTarget.style.boxShadow = e.clientY > rect.top + rect.height / 2
+        ? '0 2px 0 var(--accent)' : '0 -2px 0 var(--accent)';
+}
+
+function playlistDragLeave(e) {
+    e.currentTarget.style.boxShadow = '';
+}
+
+function playlistDrop(e, targetIdx) {
+    if (draggedPlaylistIdx === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearPlaylistDragHighlights();
+    const from = draggedPlaylistIdx;
+    const rect = e.currentTarget.getBoundingClientRect();
+    let insertAt = targetIdx;
+    if (e.clientY > rect.top + rect.height / 2) insertAt++;
+    if (from < insertAt) insertAt--;
+
+    draggedPlaylistIdx = null;
+    stopPlaylistAutoScroll();
+    const sec = document.querySelector('.playlist-section');
+    if (sec) sec.classList.remove('dragging-playlist');
+
+    if (from === insertAt) {
+        renderSidebarPlaylists();
+        return;
+    }
+    let saved = JSON.parse(localStorage.getItem('customYTPlaylists') || '[]');
+    if (from < 0 || from >= saved.length) return;
+    const [moved] = saved.splice(from, 1);
+    saved.splice(Math.max(0, Math.min(insertAt, saved.length)), 0, moved);
+    localStorage.setItem('customYTPlaylists', JSON.stringify(saved));
+    renderSidebarPlaylists();
+}
+
 function renderSidebarPlaylists() {
     const container = document.getElementById('sidebar-playlists');
     if (!container) return;
@@ -370,27 +563,77 @@ function renderSidebarPlaylists() {
     `;
 
     let saved = JSON.parse(localStorage.getItem('customYTPlaylists') || '[]');
-    saved.forEach(pl => {
+    saved.forEach((pl, idx) => {
         let safeTitle = pl.title.replace(/'/g, "\\'").replace(/"/g, '&quot;');
         let safeId = pl.id;
         html += `
-        <div style="display:flex;justify-content:space-between;align-items:center;padding-right:10px;"
+        <div style="display:flex;justify-content:space-between;align-items:center;padding-right:10px;gap:8px;"
              class="menu-item playlist-link"
+             draggable="true"
+             onclick="fetchYTPlaylist('${safeId}', '${safeTitle}')"
+             ondragstart="playlistDragStart(event, ${idx})"
+             ondragend="playlistDragEnd(event)"
+             ondragover="playlistDragOver(event)"
+             ondragleave="playlistDragLeave(event)"
+             ondrop="playlistDrop(event, ${idx})"
              data-type="sidebar-yt-playlist"
+             data-index="${idx}"
              data-id="${safeId}"
              data-title="${safeTitle}"
              oncontextmenu="event.preventDefault(); showSidebarPlaylistCtx(event, '${safeId}', '${safeTitle}')">
-            <a onclick="fetchYTPlaylist('${safeId}', '${safeTitle}')"
-               style="flex:1;cursor:pointer;display:flex;align-items:center;gap:10px;overflow:hidden;">
+            <a style="flex:1;min-width:0;cursor:inherit;display:flex;align-items:center;gap:10px;overflow:hidden;">
                 <span class="material-icons-round" style="color:#ff0000">play_circle</span>
                 <span class="playlist-name" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${pl.title}</span>
             </a>
-            <span class="material-icons-round" style="color:var(--dim);cursor:pointer;font-size:14px;"
+            <span class="material-icons-round" style="color:var(--dim);cursor:pointer;font-size:14px;flex-shrink:0;"
                   onclick="event.stopPropagation();removePlaylist('${pl.id}')" title="Remove">close</span>
         </div>`;
     });
 
     container.innerHTML = html;
+
+    // Container-level dragover/drop so dragging past the very top/bottom edge still scrolls & snaps cleanly to ends
+    if (!container.dataset.plDragBound) {
+        container.dataset.plDragBound = '1';
+        container.addEventListener('dragover', (e) => {
+            if (draggedPlaylistIdx === null) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (container.scrollHeight > container.clientHeight) {
+                const cRect = container.getBoundingClientRect();
+                const edge = 52;
+                if (e.clientY < cRect.top + edge) {
+                    playlistAutoScrollSpeed = -8;
+                    if (!playlistAutoScrollRaf) playlistAutoScrollRaf = requestAnimationFrame(runPlaylistAutoScroll);
+                } else if (e.clientY > cRect.bottom - edge) {
+                    playlistAutoScrollSpeed = 8;
+                    if (!playlistAutoScrollRaf) playlistAutoScrollRaf = requestAnimationFrame(runPlaylistAutoScroll);
+                }
+                updatePlaylistScrollWalls(container);
+            }
+        });
+        container.addEventListener('drop', (e) => {
+            if (draggedPlaylistIdx === null) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const cRect = container.getBoundingClientRect();
+            const savedList = JSON.parse(localStorage.getItem('customYTPlaylists') || '[]');
+            if (savedList.length === 0) return;
+            const dropAtEnd = e.clientY >= cRect.top + cRect.height / 2;
+            const from = draggedPlaylistIdx;
+            const targetIdx = dropAtEnd ? savedList.length - 1 : 0;
+            draggedPlaylistIdx = null;
+            stopPlaylistAutoScroll();
+            clearPlaylistDragHighlights();
+            const sec = document.querySelector('.playlist-section');
+            if (sec) sec.classList.remove('dragging-playlist');
+            if (from === targetIdx) { renderSidebarPlaylists(); return; }
+            const [moved] = savedList.splice(from, 1);
+            savedList.splice(targetIdx, 0, moved);
+            localStorage.setItem('customYTPlaylists', JSON.stringify(savedList));
+            renderSidebarPlaylists();
+        });
+    }
 }
 
 // REPLACE showSidebarPlaylistCtx entirely:
@@ -417,22 +660,25 @@ window.queuePlaylistFromSidebar = async function(id, title, pos) {
     if (menu) menu.style.display = 'none';
 
     try {
-        // 1. Open and wait for the playlist to sync (exactly as requested)
-        await fetchYTPlaylist(id, title);
-
-        // 2. Queue it up using the 'temp' ID so it doesn't re-fetch
-        if (currentLoadedPlaylist && currentLoadedPlaylist.length > 0) {
-            await addYTPlaylistToQueue('temp', title, pos);
-        } else {
-            if (typeof showToast === 'function') showToast("❌ Playlist failed to load.");
+        const result = await fetchPlaylistSongsOnly(id, title);
+        if (!result || !result.songs || result.songs.length === 0) {
+            if (typeof showToast === 'function') showToast(`❌ Couldn't load "${title}".`);
+            return;
         }
+
+        if (pos === 'next') {
+            queue.splice(curIdx + 1, 0, ...result.songs);
+            if (typeof showToast === 'function') showToast(`✅ ${result.songs.length} tracks from "${result.name}" — Play Next!`);
+        } else {
+            queue.push(...result.songs);
+            if (typeof showToast === 'function') showToast(`✅ ${result.songs.length} tracks from "${result.name}" added to bottom!`);
+        }
+
+        draw();
+        saveState();
     } catch (e) {
         console.error("Failed to queue playlist:", e);
-    } finally {
-        // 3. Return to home
-        if (typeof switchView === 'function') {
-            switchView('home');
-        }
+        if (typeof showToast === 'function') showToast(`❌ Couldn't load "${title}".`);
     }
 }
 
@@ -441,10 +687,11 @@ function showLocalPlaylistCtx(e) {
     if (!menu) return;
     let localPl = JSON.parse(localStorage.getItem('myLocalPlaylist') || '[]');
     menu.innerHTML = `
-        <div class="context-item" onclick="openLocalPlaylist()"><span class="material-icons-round">play_arrow</span> Play All (${localPl.length} tracks)</div>
-        <div class="context-item" onclick="localStorage.removeItem('myLocalPlaylist'); showToast('Local Favorites cleared'); document.getElementById('custom-context-menu').style.display='none';"><span class="material-icons-round">delete_sweep</span> Clear All Favorites</div>
+        <div class="context-item" onclick="openLocalPlaylist()"><span class="material-icons-round">playlist_play</span> Open Playlist (${localPl.length} tracks)</div>
+        <div class="context-item" onclick="playAllLocalFavorites()"><span class="material-icons-round">play_arrow</span> Play All</div>
+        <div class="context-item" onclick="localStorage.removeItem('myLocalPlaylist'); showToast('Local Favorites cleared'); document.getElementById('custom-context-menu').style.display='none'; if (document.getElementById('pl-detail-title')?.innerText === 'Local Favorites') openLocalPlaylist();"><span class="material-icons-round">delete_sweep</span> Clear All Favorites</div>
     `;
-    const menuHeight = 100;
+    const menuHeight = 140;
     let yPos = e.pageY;
     if (yPos + menuHeight > window.innerHeight) yPos = window.innerHeight - menuHeight;
     menu.style.left = `${e.pageX}px`;
@@ -462,31 +709,102 @@ function removePlaylist(id) {
 // ==========================================
 // --- LOCAL FAVORITES PLAYLIST ---
 // ==========================================
+const LOCAL_FAV_ICON_SVG = 'data:image/svg+xml;utf8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">' +
+    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">' +
+    '<stop offset="0%" stop-color="#193b52"/><stop offset="100%" stop-color="#0b1c29"/></linearGradient></defs>' +
+    '<rect width="240" height="240" rx="28" fill="url(#g)"/>' +
+    '<path d="M120 192s-62-39.4-62-84c0-20.4 16.2-36 36-36 11.4 0 21.8 5.6 26 14.4 4.2-8.8 14.6-14.4 26-14.4 19.8 0 36 15.6 36 36 0 44.6-62 84-62 84z" fill="#4cc2ff"/>' +
+    '</svg>'
+);
+
 window.openLocalPlaylist = function () {
-    let localPl = JSON.parse(localStorage.getItem('myLocalPlaylist') || '[]');
+    ++activePlaylistLoadId;
+    lockPlaylistSection();
+    document.body.classList.remove('player-mode');
+    if (typeof switchView === 'function') switchView('playlist');
+
+    const titleEl = document.getElementById('pl-detail-title');
+    const subtitleEl = document.getElementById('pl-subtitle-label');
+    const countEl = document.getElementById('pl-track-count');
+    const detailImg = document.getElementById('pl-detail-img');
+    const tracklistEl = document.getElementById('playlist-tracklist');
+
+    const localPl = JSON.parse(localStorage.getItem('myLocalPlaylist') || '[]');
+    currentLoadedPlaylist = [...localPl];
+
+    if (titleEl) titleEl.innerText = 'Local Favorites';
+    if (subtitleEl) subtitleEl.innerText = 'Saved Songs';
+    if (countEl) countEl.innerText = localPl.length;
+    if (detailImg) detailImg.src = LOCAL_FAV_ICON_SVG;
+
+    if (!tracklistEl) return;
+
     if (localPl.length === 0) {
-        if (typeof showToast === 'function') showToast("Your Local Playlist is empty! Right-click a song to add one.");
+        tracklistEl.innerHTML = `<div style="color:var(--dim); padding: 40px; text-align: center; font-size: 1rem;">No favorites saved yet. Click ⋮ → Save to Playlist or right-click any song!</div>`;
         return;
     }
-    if (activeQMode === 'main') { mainQueue = [...queue]; mainIdx = curIdx; }
-    activeQMode = 'playlist';
-    plQueue = [...localPl];
-    plIdx = 0;
-    queue = [...localPl];
-    curIdx = 0;
-    const btnMain = document.getElementById('btn-q-main');
-    const btnPl = document.getElementById('btn-q-pl');
-    if (btnMain) btnMain.classList.toggle('active', false);
-    if (btnPl) btnPl.classList.toggle('active', true);
-    if (typeof draw === 'function') draw();
-    if (typeof saveState === 'function') saveState();
-    if (typeof play === 'function') play(0);
-    if (typeof showToast === 'function') showToast("Loaded Local Favorites! ❤️");
-    const playerView = document.getElementById('view-player');
-    if (playerView) {
-        document.body.classList.add('player-mode');
-        document.body.classList.remove('home-mode');
-        if (typeof switchView === 'function') switchView('player');
+
+    let html = '';
+    localPl.forEach((song, i) => {
+        const encodedSong = encodeURIComponent(JSON.stringify(song));
+        const hasOnlineCover = song.cover && song.cover.startsWith('http');
+        const safeTitle = (typeof cleanTopicText === 'function' ? cleanTopicText(song.t || 'Unknown') : (song.t || 'Unknown')).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const safeArtist = (typeof cleanTopicText === 'function' ? cleanTopicText(song.a || 'Unknown Artist') : (song.a || 'Unknown Artist')).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const imgId = `fav-cover-${i}`;
+        const coverHtml = hasOnlineCover
+            ? `<img src="${song.cover}" style="width: 42px; height: 42px; min-width: 42px; border-radius: 6px; object-fit: cover; margin: 0 15px; flex-shrink: 0; box-shadow: 0 4px 8px rgba(0,0,0,0.4);">`
+            : `<div id="${imgId}" style="width: 42px; height: 42px; min-width: 42px; border-radius: 6px; background: rgba(76,194,255,0.12); display: flex; align-items: center; justify-content: center; margin: 0 15px; flex-shrink: 0;"><span class="material-icons-round" style="color:#4cc2ff; font-size:20px;">music_note</span></div>`;
+
+        html += `
+        <div class="track-row playlist-track-item"
+             data-type="history-item"
+             data-local-fav-idx="${i}"
+             data-song="${encodedSong}"
+             onclick="playFromPlaylist(${i})"
+             style="display: flex; align-items: center; padding: 10px 15px; border-radius: 8px; border-bottom: 1px solid rgba(255,255,255,0.05); cursor: pointer; transition: background 0.2s;">
+            <div class="track-num" style="width: 35px; color: var(--dim); text-align: center; font-size: 0.9rem; flex-shrink: 0;">${i + 1}</div>
+            ${coverHtml}
+            <div style="display:flex; flex-direction:column; overflow:hidden; flex-grow: 1; padding-right: 15px;">
+                <span style="color:white; font-weight:bold; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-size: 1rem;">${safeTitle}</span>
+                <span style="color:var(--dim); font-size:0.85rem; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; margin-top: 2px;">${safeArtist}</span>
+            </div>
+            <span class="material-icons-round" style="color:${song.isOnline ? '#4cc2ff' : '#ffcd43'}; font-size:18px; flex-shrink: 0; margin-right: 10px;" title="${song.isOnline ? 'Online Stream' : 'Local File'}">${song.isOnline ? 'cloud' : 'folder'}</span>
+        </div>`;
+    });
+    tracklistEl.innerHTML = html;
+
+    // Extract embedded cover art for local MP3 favorites lazily
+    localPl.forEach((song, i) => {
+        if (!song.isOnline && song.p && typeof extractHistoryLocalArt === 'function') {
+            extractHistoryLocalArt(song.p, `fav-cover-${i}`);
+        }
+    });
+};
+
+window.playAllLocalFavorites = function () {
+    const localPl = JSON.parse(localStorage.getItem('myLocalPlaylist') || '[]');
+    if (localPl.length === 0) {
+        if (typeof showToast === 'function') showToast("Your Local Favorites is empty!");
+        return;
+    }
+    currentLoadedPlaylist = [...localPl];
+    const menu = document.getElementById('custom-context-menu');
+    if (menu) menu.style.display = 'none';
+    playFromPlaylist(0);
+};
+
+window.removeFromLocalFavorites = function (index) {
+    let localPl = JSON.parse(localStorage.getItem('myLocalPlaylist') || '[]');
+    if (index >= 0 && index < localPl.length) {
+        const [removed] = localPl.splice(index, 1);
+        localStorage.setItem('myLocalPlaylist', JSON.stringify(localPl));
+        if (typeof showToast === 'function') showToast(`🗑️ Removed "${removed.t || 'Song'}" from Local Favorites`);
+    }
+    const menu = document.getElementById('custom-context-menu');
+    if (menu) menu.style.display = 'none';
+    if (document.getElementById('pl-detail-title')?.innerText === 'Local Favorites') {
+        openLocalPlaylist();
     }
 };
 
@@ -542,24 +860,35 @@ function lockPlaylistSection() {
 // ==========================================
 // --- SMART LISTENING HISTORY ENGINE ---
 // ==========================================
+function dedupeHistoryList(rawHistory) {
+    const cleaned = [];
+    const seenKeys = new Set();
+    const seenYtIds = new Set();
+    for (let i = 0; i < rawHistory.length; i++) {
+        const s = rawHistory[i];
+        if (!s) continue;
+        const taKey = ((s.t || '').trim().toLowerCase() + '::' + (s.a || '').trim().toLowerCase());
+        const key = s.isOnline ? ('online::' + taKey) : ('local::' + (s.p || taKey));
+        if (seenKeys.has(key)) continue;
+        if (s.ytId && seenYtIds.has(s.ytId)) continue;
+        seenKeys.add(key);
+        if (s.ytId) seenYtIds.add(s.ytId);
+        cleaned.push(s);
+    }
+    return cleaned;
+}
+
 function addToHistory(song) {
     if (!song) return;
     let history = JSON.parse(localStorage.getItem('playHistory') || '[]');
     
-    // 🔥 NEW: Flawless Deduplicator
-    // Matches YouTube by exact ID, Saavn by Title+Artist, and Local files by path
-    const getUid = (s) => (s.ytId ? s.ytId : (s.isOnline ? s.t + "::" + s.a : s.p));
-    const currentUid = getUid(song);
-    
-    // Remove any previous entries of this exact song
-    history = history.filter(s => getUid(s) !== currentUid);
-    
-    // Strip base64 cover art to prevent localStorage bloat
-    const safeSong = Object.assign({}, song);
+    // Strip base64 cover art to prevent localStorage bloat and stamp freshness for trusted ytId reuse
+    const safeSong = Object.assign({}, song, { savedAt: Date.now(), histVer: 2 });
     if (safeSong.cover && safeSong.cover.startsWith('data:')) delete safeSong.cover;
     
-    // Add to the top of history
+    // Prepend newest play, then deduplicate strictly (keeps newest entry)
     history.unshift(safeSong);
+    history = dedupeHistoryList(history);
     
     if (history.length > 500) history = history.slice(0, 500);
     try {
@@ -596,7 +925,12 @@ function openHistoryView() {
 function renderHistoryView() {
     const container = document.getElementById('history-list');
     if (!container) return;
-    const history = JSON.parse(localStorage.getItem('playHistory') || '[]');
+    let history = JSON.parse(localStorage.getItem('playHistory') || '[]');
+    const deduped = dedupeHistoryList(history);
+    if (deduped.length !== history.length) {
+        history = deduped;
+        try { localStorage.setItem('playHistory', JSON.stringify(history)); } catch (e) {}
+    }
     if (history.length === 0) {
         container.innerHTML = `<div style="color:var(--dim); padding: 50px; text-align: center; font-size: 1.2rem;">No history yet. Start playing some tracks!</div>`;
         return;
@@ -614,12 +948,12 @@ function renderHistoryView() {
             coverHtml = `<div id="${imgId}" style="width: 45px !important; height: 45px !important; min-width: 45px !important; border-radius: 6px; background: rgba(255,255,255,0.05); display: flex; align-items: center; justify-content: center; flex-shrink: 0 !important;"><span class="material-icons-round" style="color:var(--dim);">music_note</span></div>`;
         }
 
-        let safeTitle = s.t ? s.t.replace(/'/g, "\\'").replace(/"/g, '&quot;') : 'Unknown';
-        let safeArtist = s.a ? s.a.replace(/'/g, "\\'").replace(/"/g, '&quot;') : 'Unknown Artist';
+        let safeTitle = s.t ? (typeof cleanTopicText === 'function' ? cleanTopicText(s.t) : s.t).replace(/'/g, "\\'").replace(/"/g, '&quot;') : 'Unknown';
+        let safeArtist = s.a ? (typeof cleanTopicText === 'function' ? cleanTopicText(s.a) : s.a).replace(/'/g, "\\'").replace(/"/g, '&quot;') : 'Unknown Artist';
         let encodedSong = encodeURIComponent(JSON.stringify(s));
         
         html += `
-        <div class="track-row" data-type="history-item" data-song="${encodedSong}" data-local-path="${!s.isOnline ? s.p : ''}" data-img-id="${imgId}" onclick="playFromHistory(${i})" style="display: flex !important; flex-direction: row !important; align-items: center !important; padding: 10px 15px !important; border-radius: 8px; cursor: pointer; border-bottom: 1px solid rgba(255,255,255,0.05);">
+        <div class="track-row" data-type="history-item" data-is-history="true" data-song="${encodedSong}" data-local-path="${!s.isOnline ? s.p : ''}" data-img-id="${imgId}" onclick="playFromHistory(${i})" style="display: flex !important; flex-direction: row !important; align-items: center !important; padding: 10px 15px !important; border-radius: 8px; cursor: pointer; border-bottom: 1px solid rgba(255,255,255,0.05);">
             <div style="width: 30px !important; min-width: 30px !important; text-align: left !important; color: var(--dim) !important; font-size: 0.9rem !important; flex-shrink: 0 !important; margin: 0 !important; padding: 0 !important;">${i + 1}</div>
             ${coverHtml}
             <div style="display: flex !important; flex-direction: column !important; overflow: hidden !important; flex-grow: 1 !important; margin-left: 15px !important; margin-right: 15px !important; padding: 0 !important;">
@@ -627,7 +961,7 @@ function renderHistoryView() {
                 <div style="color: var(--dim) !important; font-size: 0.85rem !important; white-space: nowrap !important; text-overflow: ellipsis !important; overflow: hidden !important; margin: 2px 0 0 0 !important; padding: 0 !important;">${safeArtist}</div>
             </div>
             <div style="margin: 0 !important; padding: 0 !important; flex-shrink: 0 !important;">
-                <span class="material-icons-round" style="color:var(--dim) !important; font-size:20px !important; margin: 0 !important; padding: 0 !important;" title="${s.isOnline ? 'Online Stream' : 'Local File'}">${s.isOnline ? 'cloud' : 'folder'}</span>
+                <span class="material-icons-round" style="color:${s.isOnline ? '#4cc2ff' : '#ffcd43'} !important; font-size:20px !important; margin: 0 !important; padding: 0 !important;" title="${s.isOnline ? 'Online Stream' : 'Local File'}">${s.isOnline ? 'cloud' : 'folder'}</span>
             </div>
         </div>`;
     });
@@ -665,31 +999,54 @@ function renderHistoryView() {
     rows.forEach(row => window.historyArtObserver.observe(row));
 }
 
+const localArtCache = new Map();
+
+function applyLocalArtTag(targetEl, base64Url) {
+    if (!targetEl || !targetEl.isConnected) return;
+    const sz = targetEl.style.width || '45px';
+    const margin = targetEl.style.margin ? ` margin: ${targetEl.style.margin};` : '';
+    targetEl.outerHTML = `<img src="${base64Url}" style="width: ${sz} !important; height: ${sz} !important; min-width: ${sz} !important; border-radius: 6px; object-fit: cover; flex-shrink: 0 !important;${margin} box-shadow: 0 4px 10px rgba(0,0,0,0.5);">`;
+}
+
 function extractHistoryLocalArt(filePath, targetElementId) {
+    if (!filePath || !targetElementId) return;
     const targetEl = document.getElementById(targetElementId);
     if (!targetEl) return;
+
+    if (localArtCache.has(filePath)) {
+        const cached = localArtCache.get(filePath);
+        if (cached) applyLocalArtTag(targetEl, cached);
+        return;
+    }
+
+    if (!window.jsmediatags) return;
 
     fetch(encodeURI(`file://${filePath.replace(/\\/g, '/')}`).replace(/#/g, '%23').replace(/\?/g, '%3F'))
         .then(res => res.blob())
         .then(blob => {
             window.jsmediatags.read(blob, {
                 onSuccess: function (tag) {
-                    const picture = tag.tags.picture;
-                    if (picture) {
-                        let b64 = "";
-                        const bytes = new Uint8Array(picture.data);
-                        for (let i = 0; i < bytes.byteLength; i++) {
-                            b64 += String.fromCharCode(bytes[i]);
-                        }
-                        const base64Url = "data:" + picture.format + ";base64," + window.btoa(b64);
-                        
-                        // Replace the folder placeholder with a beautiful image tag live!
-                        if (targetEl) {
-                            targetEl.outerHTML = `<img src="${base64Url}" style="width: 45px !important; height: 45px !important; min-width: 45px !important; border-radius: 6px; object-fit: cover; flex-shrink: 0 !important; box-shadow: 0 4px 10px rgba(0,0,0,0.5);">`;
-                        }
+                    const picture = tag.tags && tag.tags.picture;
+                    if (!picture) {
+                        localArtCache.set(filePath, null);
+                        return;
                     }
+                    let b64 = "";
+                    const bytes = new Uint8Array(picture.data);
+                    for (let i = 0; i < bytes.byteLength; i++) {
+                        b64 += String.fromCharCode(bytes[i]);
+                    }
+                    const base64Url = "data:" + picture.format + ";base64," + window.btoa(b64);
+                    if (localArtCache.size > 150) {
+                        localArtCache.delete(localArtCache.keys().next().value);
+                    }
+                    localArtCache.set(filePath, base64Url);
+                    const freshTarget = document.getElementById(targetElementId);
+                    if (freshTarget) applyLocalArtTag(freshTarget, base64Url);
                 },
-                onError: function() { console.log("No embedded metadata art found for: " + filePath); }
+                onError: function() {
+                    localArtCache.set(filePath, null);
+                }
             });
         }).catch(() => {});
 }
@@ -702,9 +1059,33 @@ function clearHistory() {
     }
 }
 
+const HISTORY_YTID_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+function sanitizeHistorySong(song) {
+    if (!song) return null;
+    const copy = Object.assign({}, song);
+    // Trust verified ytId from this app version for 30 days (instant replay, zero search!)
+    // Re-resolve only if it's an old entry, older than 30 days, or a JioSaavn fallback
+    if (copy.isOnline) {
+        const isFreshTrusted = copy.ytId
+            && copy.histVer === 2
+            && !copy.isJioSaavnFallback
+            && typeof copy.savedAt === 'number'
+            && (Date.now() - copy.savedAt) < HISTORY_YTID_MAX_AGE_MS;
+        if (!isFreshTrusted) {
+            copy.ytId = null;
+            copy.p = '';
+            copy.needsAudioStream = true;
+            copy.isYTPlaylist = false;
+            copy.isJioSaavnFallback = false;
+        }
+    }
+    return copy;
+}
+
 function playFromHistory(index) {
     const history = JSON.parse(localStorage.getItem('playHistory') || '[]');
-    const song = history[index];
+    const song = sanitizeHistorySong(history[index]);
     if (!song) return;
     const insertPos = queue.length === 0 ? 0 : curIdx + 1;
     queue.splice(insertPos, 0, song);
@@ -712,7 +1093,8 @@ function playFromHistory(index) {
 }
 
 function playFromHistorySearch(encodedSong, targetId) {
-    const song = JSON.parse(decodeURIComponent(encodedSong));
+    const song = sanitizeHistorySong(JSON.parse(decodeURIComponent(encodedSong)));
+    if (!song) return;
     const insertPos = queue.length === 0 ? 0 : curIdx + 1;
     queue.splice(insertPos, 0, song);
     const searchInputs = ['sidebar-search', 'imm-search'];
@@ -836,17 +1218,23 @@ window.addYTPlaylistToQueue = async function(playlistId, playlistTitleOrPosition
     const menu = document.getElementById('custom-context-menu');
     if (menu) menu.style.display = 'none';
 
-    if (playlistId !== 'temp') {
-        showToast("⏳ Loading playlist...");
-        await fetchYTPlaylist(playlistId, playlistTitle);
+    let songs = null;
+    let resolvedTitle = playlistTitle;
+
+    if (playlistId === 'temp') {
+        songs = currentLoadedPlaylist && currentLoadedPlaylist.length > 0 ? [...currentLoadedPlaylist] : null;
+    } else {
+        const result = await fetchPlaylistSongsOnly(playlistId, playlistTitle);
+        if (result && result.songs && result.songs.length > 0) {
+            songs = result.songs;
+            resolvedTitle = result.name || playlistTitle;
+        }
     }
 
-    if (!currentLoadedPlaylist || currentLoadedPlaylist.length === 0) {
-        showToast("❌ Playlist failed to load.");
+    if (!songs || songs.length === 0) {
+        showToast(`❌ Couldn't load "${playlistTitle}".`);
         return;
     }
-
-    const songs = [...currentLoadedPlaylist];
 
     if (pos === 'next') {
         queue.splice(curIdx + 1, 0, ...songs);
