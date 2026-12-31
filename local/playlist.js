@@ -948,20 +948,27 @@ function renderHistoryView() {
             coverHtml = `<div id="${imgId}" style="width: 45px !important; height: 45px !important; min-width: 45px !important; border-radius: 6px; background: rgba(255,255,255,0.05); display: flex; align-items: center; justify-content: center; flex-shrink: 0 !important;"><span class="material-icons-round" style="color:var(--dim);">music_note</span></div>`;
         }
 
-        let safeTitle = s.t ? (typeof cleanTopicText === 'function' ? cleanTopicText(s.t) : s.t).replace(/'/g, "\\'").replace(/"/g, '&quot;') : 'Unknown';
-        let safeArtist = s.a ? (typeof cleanTopicText === 'function' ? cleanTopicText(s.a) : s.a).replace(/'/g, "\\'").replace(/"/g, '&quot;') : 'Unknown Artist';
+        const escapeHtmlText = (str) => String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+        let safeTitle = s.t ? escapeHtmlText(typeof cleanTopicText === 'function' ? cleanTopicText(s.t) : s.t) : 'Unknown';
+        let safeArtist = s.a ? escapeHtmlText(typeof cleanTopicText === 'function' ? cleanTopicText(s.a) : s.a) : 'Unknown Artist';
+        let safeLocalPath = !s.isOnline && s.p ? escapeHtmlText(s.p) : '';
         let encodedSong = encodeURIComponent(JSON.stringify(s));
         
         html += `
-        <div class="track-row" data-type="history-item" data-is-history="true" data-song="${encodedSong}" data-local-path="${!s.isOnline ? s.p : ''}" data-img-id="${imgId}" onclick="playFromHistory(${i})" style="display: flex !important; flex-direction: row !important; align-items: center !important; padding: 10px 15px !important; border-radius: 8px; cursor: pointer; border-bottom: 1px solid rgba(255,255,255,0.05);">
+        <div class="track-row" data-type="history-item" data-is-history="true" data-song="${encodedSong}" data-local-path="${safeLocalPath}" data-img-id="${imgId}" onclick="playFromHistory(${i})" style="display: flex !important; flex-direction: row !important; align-items: center !important; padding: 10px 15px !important; border-radius: 8px; cursor: pointer; border-bottom: 1px solid rgba(255,255,255,0.05);">
             <div style="width: 30px !important; min-width: 30px !important; text-align: left !important; color: var(--dim) !important; font-size: 0.9rem !important; flex-shrink: 0 !important; margin: 0 !important; padding: 0 !important;">${i + 1}</div>
             ${coverHtml}
             <div style="display: flex !important; flex-direction: column !important; overflow: hidden !important; flex-grow: 1 !important; margin-left: 15px !important; margin-right: 15px !important; padding: 0 !important;">
                 <div style="color: white !important; font-size: 1rem !important; font-weight: bold !important; white-space: nowrap !important; text-overflow: ellipsis !important; overflow: hidden !important; margin: 0 !important; padding: 0 !important;">${safeTitle}</div>
                 <div style="color: var(--dim) !important; font-size: 0.85rem !important; white-space: nowrap !important; text-overflow: ellipsis !important; overflow: hidden !important; margin: 2px 0 0 0 !important; padding: 0 !important;">${safeArtist}</div>
             </div>
-            <div style="margin: 0 !important; padding: 0 !important; flex-shrink: 0 !important;">
-                <span class="material-icons-round" style="color:${s.isOnline ? '#4cc2ff' : '#ffcd43'} !important; font-size:20px !important; margin: 0 !important; padding: 0 !important;" title="${s.isOnline ? 'Online Stream' : 'Local File'}">${s.isOnline ? 'cloud' : 'folder'}</span>
+            <div class="history-type-btn" role="button" tabindex="0" aria-label="Remove from history" title="Remove from history" onclick="event.stopPropagation(); removeFromHistory(${i})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();event.stopPropagation();removeFromHistory(${i});}">
+                <span class="material-icons-round history-type-icon" style="color:${s.isOnline ? '#4cc2ff' : '#ffcd43'} !important;">${s.isOnline ? 'cloud' : 'folder'}</span>
+                <span class="material-icons-round history-remove-icon">close</span>
             </div>
         </div>`;
     });
@@ -1056,6 +1063,23 @@ function clearHistory() {
         localStorage.removeItem('playHistory');
         renderHistoryView();
         if (typeof showToast === 'function') showToast("History cleared! 🧹");
+    }
+}
+
+function removeFromHistory(index) {
+    const history = JSON.parse(localStorage.getItem('playHistory') || '[]');
+    if (index < 0 || index >= history.length) return;
+    const removed = history.splice(index, 1)[0];
+    try {
+        localStorage.setItem('playHistory', JSON.stringify(history));
+    } catch (e) {}
+    const histView = document.getElementById('view-history');
+    const prevScroll = histView ? histView.scrollTop : 0;
+    renderHistoryView();
+    if (histView) histView.scrollTop = prevScroll;
+    if (typeof showToast === 'function') {
+        const label = removed && removed.t ? (typeof cleanTopicText === 'function' ? cleanTopicText(removed.t) : removed.t) : 'track';
+        showToast(`Removed "${label}" from history`);
     }
 }
 

@@ -117,7 +117,10 @@ function pickBestYTMusicMatch(results, targetTitle, targetArtist) {
         }
 
         if (aNorm && iArtist && (iArtist === aNorm || iArtist.includes(aNorm) || aNorm.includes(iArtist))) {
-            score += 35;
+            score += 80;
+        } else if (aNorm && iArtist) {
+            // Penalize completely wrong artists so a failed primary track never swaps to another artist's song
+            score -= 180;
         }
 
         if (score > bestScore) {
@@ -125,6 +128,8 @@ function pickBestYTMusicMatch(results, targetTitle, targetArtist) {
             best = item;
         }
     }
+    // Reject wrong-artist fallbacks when target artist was provided and no candidate matched it
+    if (aNorm && bestScore < 60) return null;
     return best;
 }
 
@@ -805,6 +810,18 @@ function play(i) {
                         setTimeout(() => { if (typeof advanceQueueToNext === 'function') advanceQueueToNext(); }, 2000);
                         return;
                     }
+                    // Retry the SAME verified ytId once on transient stream glitches before blacklisting it
+                    const retryKey = 'retried_' + s.ytId;
+                    if (!sessionStorage.getItem(retryKey)) {
+                        sessionStorage.setItem(retryKey, '1');
+                        console.log(`Transient stream error for ${s.ytId} — retrying same ID once before fallback...`);
+                        if (typeof showToast === 'function') showToast(`↻ Reconnecting: ${s.t}...`);
+                        setTimeout(() => {
+                            if (queue[curIdx] === s && s.ytId) playYT(port);
+                        }, 800);
+                        return;
+                    }
+
                     console.log("YT Stream Crashed! Engaging emergency alternative search...");
                     if (typeof showToast === 'function') showToast(`⚠ Stream blocked. Finding alternative...`);
 
